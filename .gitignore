@@ -1,0 +1,34 @@
+# macOS & Xcode
+.DS_Store
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+build/
+*.xcuserstate
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.build/
+.swiftpm/
+Packages/**/.build/
+Packages/**/.swiftpm/
+
+# Local model weights & caches (never commit weights)
+*.gguf
+*.safetensors
+*.mlmodelc
+*.mlpackage
+Models/
+.models/
+
+# Secrets & local env
+.env
+.env.local
+*.p12
+*.mobileprovision
+Config.local.xcconfig
