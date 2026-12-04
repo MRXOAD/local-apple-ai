@@ -1,0 +1,85 @@
+name: LocalAppleAI
+options:
+  minimumXcodeGenVersion: 2.49.0
+  xcodeVersion: "26.0"
+  deploymentTarget:
+    iOS: "17.0"
+    macOS: "14.0"
+    tvOS: "17.0"
+    watchOS: "10.0"
+packages:
+  LocalAppleKit:
+    path: Packages/LocalAppleKit
+settings:
+  base:
+    LOCALAPPLEAI_BUNDLE_ID: org.localappleai.app
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: 1
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+targetTemplates:
+  ChatApp:
+    type: application
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_CFBundleDisplayName: LocalAppleAI
+    dependencies:
+      - package: LocalAppleKit
+        product: SharedUI
+targets:
+  LocalAppleAI-iOS:
+    templates: [ChatApp]
+    platform: iOS
+    sources: [Apps/iOS]
+    dependencies:
+      - target: LocalAppleAI-watchOS
+        embed: true
+        link: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(LOCALAPPLEAI_BUNDLE_ID)
+        TARGETED_DEVICE_FAMILY: "1,2"
+        INFOPLIST_FILE: Apps/Support/LANInfo.plist
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+  LocalAppleAI-macOS:
+    templates: [ChatApp]
+    platform: macOS
+    sources: [Apps/macOS]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(LOCALAPPLEAI_BUNDLE_ID).mac
+        INFOPLIST_FILE: Apps/Support/LANInfo.plist
+  LocalAppleAI-tvOS:
+    templates: [ChatApp]
+    platform: tvOS
+    sources: [Apps/tvOS]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(LOCALAPPLEAI_BUNDLE_ID).tv
+        INFOPLIST_FILE: Apps/Support/LANInfo.plist
+  LocalAppleAI-watchOS:
+    templates: [ChatApp]
+    platform: watchOS
+    sources:
+      - path: Apps/watchOS
+        excludes: [Info.plist]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(LOCALAPPLEAI_BUNDLE_ID).watchkitapp
+        INFOPLIST_FILE: Apps/watchOS/Info.plist
+        SKIP_INSTALL: YES
+schemes:
+  LocalAppleAI-iOS:
+    build:
+      targets: { LocalAppleAI-iOS: all }
+  LocalAppleAI-macOS:
+    build:
+      targets: { LocalAppleAI-macOS: all }
+  LocalAppleAI-tvOS:
+    build:
+      targets: { LocalAppleAI-tvOS: all }
+  LocalAppleAI-watchOS:
+    build:
+      targets: { LocalAppleAI-watchOS: all }
