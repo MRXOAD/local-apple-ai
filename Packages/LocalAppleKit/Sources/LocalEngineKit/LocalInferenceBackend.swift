@@ -1,0 +1,18 @@
+import CoreKit
+
+public enum UnloadReason: String, Equatable, Sendable {
+  case memoryPressure, background, modelSwitch, manual
+}
+
+public protocol LocalInferenceBackend: LLMProvider {
+  var loadedModelID: String? { get async }
+  /// Estimated resident model footprint in MiB. `nil` when the OS manages the memory.
+  var estimatedFootprintMB: Int? { get }
+
+  func unload(reason: UnloadReason) async
+}
+
+extension LocalInferenceBackend {
+  public var tier: InferenceTier { .onDevice }
+  public var estimatedFootprintMB: Int? { model?.estimatedMemoryMB }
+}

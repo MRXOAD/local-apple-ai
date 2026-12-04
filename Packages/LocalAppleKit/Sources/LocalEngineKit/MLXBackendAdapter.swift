@@ -1,0 +1,72 @@
+import CoreKit
+
+public struct MLXMemoryConfiguration: Equatable, Sendable {
+  public let cacheLimitBytes: Int
+  public let contextLength: Int
+
+  public init(budget: MemoryBudget, model: ModelDescriptor, request: InferenceRequest) {
+    cacheLimitBytes = budget.mlxCacheLimitBytes
+    contextLength =
+      request.contextLength ?? min(model.recommendedContextLength, budget.maxContextLength)
+  }
+}
+
+public struct MLXBackendAdapter: LocalInferenceBackend {
+  public let id: String
+  public let displayName: String
+  public let supportedPlatforms: Set<ApplePlatform> = [.iOS, .iPadOS, .macOS]
+  public var model: ModelDescriptor? { descriptor }
+  public var loadedModelID: String? { get async { await currentModel() } }
+
+  private let descriptor: ModelDescriptor
+  private let capability: DeviceCapability
+  private let policy: MemoryBudgetPolicy
+  private let currentModel: @Sendable () async -> String?
+  private let generate: @Sendable (InferenceRequest, MLXMemoryConfiguration) -> InferenceStream
+  private let release: @Sendable (UnloadReason) async -> Void
+
+  public init(
+    model: ModelDescriptor,
+    capability: DeviceCapability,
+    policy: MemoryBudgetPolicy = MemoryBudgetPolicy(),
+    loadedModelID: @escaping @Sendable () async -> String?,
+    generate: @escaping @Sendable (InferenceRequest, MLXMemoryConfiguration) -> InferenceStream,
+    unload: @escaping @Sendable (UnloadReason) async -> Void
+  ) {
+    id = "mlx/\(model.id)"
+    displayName = model.name
+    descriptor = model
+    self.capability = capability
+    self.policy = policy
+    currentModel = loadedModelID
+    self.generate = generate
+    release = unload
+  }
+
+  public func availability(for capability: DeviceCapability) -> ProviderAvailability {
+    guard descriptor.backendKind == .mlx, supportedPlatforms.contains(capability.platform),
+      capability.supportsMetal, policy.budget(for: capability).mlxCacheLimitBytes > 0
+    else { return .unavailable(reason: "MLX needs its own model and a supported Metal device.") }
+    return .available
+  }
+
+  public func stream(_ request: InferenceRequest) -> InferenceStream {
+    makeInferenceStream { continuation in
+      try request.validate()
+      if case .unavailable(let reason) = availability(for: capability) {
+        throw InferenceError.providerUnavailable(id: id, reason: reason)
+      }
+      if let reason = policy.rejectionReason(for: descriptor, on: capability, request: request) {
+        throw InferenceError.providerUnavailable(id: id, reason: reason)
+      }
+      let config = MLXMemoryConfiguration(
+        budget: policy.budget(for: capability), model: descriptor, request: request)
+      for try await event in generate(request, config) {
+        try Task.checkCancellation()
+        continuation.yield(event)
+      }
+    }
+  }
+
+  public func unload(reason: UnloadReason) async { await release(reason) }
+}
