@@ -46,6 +46,9 @@
 
   public struct MessageBubbleView: View {
     public let message: ChatMessage
+    #if os(tvOS)
+      @FocusState private var focused: Bool
+    #endif
 
     public init(message: ChatMessage) { self.message = message }
 
@@ -69,7 +72,17 @@
       .padding()
       .background(
         message.role == .user ? Color.accentColor.opacity(0.12) : Color.secondary.opacity(0.1),
-        in: .rect(cornerRadius: 16))
+        in: .rect(cornerRadius: 16)
+      )
+      #if os(tvOS)
+        .focusable()
+        .focused($focused)
+        .focusEffectDisabled()
+        .overlay {
+          RoundedRectangle(cornerRadius: 16)
+          .strokeBorder(Color.accentColor.opacity(focused ? 0.65 : 0), lineWidth: 2)
+        }
+      #endif
     }
   }
 

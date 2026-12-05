@@ -46,8 +46,13 @@ public actor ModelStorageManager {
     let support = try FileManager.default.url(
       for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true
     )
-    return ModelStorageManager(
-      rootURL: support.appendingPathComponent("LocalAppleAI/Models", isDirectory: true))
+    let root = support.appendingPathComponent("LocalAppleAI/Models", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    var excludedRoot = root
+    var values = URLResourceValues()
+    values.isExcludedFromBackup = true
+    try excludedRoot.setResourceValues(values)
+    return ModelStorageManager(rootURL: root)
   }
 
   public func modelDirectory(for id: String, create: Bool = false) throws -> URL {
@@ -94,18 +99,20 @@ public actor ModelStorageManager {
 
   public func verify(_ expected: ModelFileManifest, for id: String) throws {
     let paths = Set(expected.files.map(\.relativePath))
-    guard !paths.isEmpty, paths.count == expected.files.count else {
-      throw StorageError.manifestMismatch("Expected a nonempty manifest with unique paths.")
+    let foldedPaths = Set(paths.map { $0.lowercased() })
+    guard !paths.isEmpty, foldedPaths.count == expected.files.count else {
+      throw StorageError.manifestMismatch(
+        "Expected a nonempty manifest with case-insensitively unique paths.")
+    }
+    let directory = try modelDirectory(for: id)
+    guard try Set(files(in: directory).map(\.path)) == paths else {
+      throw StorageError.manifestMismatch("The directory contains files absent from the manifest.")
     }
     for entry in expected.files {
       let url = try fileURL(for: id, relativePath: entry.relativePath)
       guard try fileType(at: url) == .typeRegular, try fileSize(at: url) == entry.byteCount,
         try sha256(at: url) == entry.sha256.lowercased()
       else { throw StorageError.manifestMismatch(entry.relativePath) }
-    }
-    let directory = try modelDirectory(for: id)
-    guard try files(in: directory).count == expected.files.count else {
-      throw StorageError.manifestMismatch("The directory contains files absent from the manifest.")
     }
   }
 

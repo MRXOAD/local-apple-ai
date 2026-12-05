@@ -54,12 +54,23 @@ public struct LlamaCppBackendAdapter: LocalInferenceBackend {
   public var loadedModelID: String? { get async { await driver.loadedModelID } }
 
   private let descriptor: ModelDescriptor
-  private let capability: DeviceCapability
+  private let capability: @Sendable () -> DeviceCapability
   private let driver: any LlamaCppRuntimeDriver
 
   public init(
     model: ModelDescriptor,
     capability: DeviceCapability,
+    driver: any LlamaCppRuntimeDriver,
+    supportedPlatforms: Set<ApplePlatform> = [.iOS, .iPadOS, .macOS, .tvOS]
+  ) {
+    self.init(
+      model: model, capability: { capability }, driver: driver,
+      supportedPlatforms: supportedPlatforms)
+  }
+
+  public init(
+    model: ModelDescriptor,
+    capability: @escaping @Sendable () -> DeviceCapability,
     driver: any LlamaCppRuntimeDriver,
     supportedPlatforms: Set<ApplePlatform> = [.iOS, .iPadOS, .macOS, .tvOS]
   ) {
@@ -96,6 +107,7 @@ public struct LlamaCppBackendAdapter: LocalInferenceBackend {
 
   public func stream(_ request: InferenceRequest) -> InferenceStream {
     makeInferenceStream { continuation in
+      let capability = capability()
       if case .unavailable(let reason) = availability(for: capability) {
         throw InferenceError.providerUnavailable(id: id, reason: reason)
       }

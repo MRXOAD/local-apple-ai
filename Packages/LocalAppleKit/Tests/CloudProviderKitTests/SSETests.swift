@@ -30,9 +30,18 @@ struct SSETests {
     var decoder = OpenAIStreamEventDecoder(style: .responses)
     let event = ServerSentEvent(
       data: """
-        {"type":"response.failed","response":{"error":{"code":"model_not_found","message":"Not found."}}}
+        {"type":"response.failed","response":{"error":{"code":"model_not_found","param":null,"status":404,"details":{"id":1}}}}
         """)
     #expect(throws: InferenceError.serverError(code: "model_not_found")) {
+      try decoder.decode(event)
+    }
+  }
+
+  @Test func responsesDecodesTopLevelErrorCode() throws {
+    var decoder = OpenAIStreamEventDecoder(style: .responses)
+    let event = ServerSentEvent(
+      data: #"{"type":"error","code":"rate_limit_exceeded","param":null,"sequence_number":1}"#)
+    #expect(throws: InferenceError.serverError(code: "rate_limit_exceeded")) {
       try decoder.decode(event)
     }
   }

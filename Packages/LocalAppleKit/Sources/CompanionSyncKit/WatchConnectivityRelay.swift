@@ -16,13 +16,6 @@
       case cancel(UUID)
     }
 
-    private enum Reply: Codable, Sendable {
-      case ready
-      case batch([InferenceStreamEvent], done: Bool)
-      case failure(String)
-    }
-
-    private static let messageLimit = 32_768
     private static let responseTokenLimit = 256
     private let session: WCSession?
     private var activationError: String?
@@ -30,7 +23,7 @@
     #if os(iOS)
       private struct Job {
         let id: UUID
-        var events: [InferenceStreamEvent] = []
+        var events = WatchRelayEventQueue()
         var failure: String?
         var done = false
       }
@@ -66,7 +59,7 @@
       }
       #if os(watchOS)
         do {
-          switch try await exchange(.probe) {
+          switch try await exchange(.probe, deadline: ContinuousClock.now + .seconds(5)) {
           case .ready: return .available
           case .failure(let reason): return .unavailable(reason: reason)
           case .batch:
@@ -130,7 +123,7 @@
           guard ContinuousClock.now < deadline else {
             throw InferenceError.invalidResponse("The iPhone relay timed out.")
           }
-          switch try await exchange(command) {
+          switch try await exchange(command, deadline: min(deadline, .now + .seconds(5))) {
           case .ready:
             throw InferenceError.invalidResponse("The iPhone relay sent an unexpected response.")
           case .failure(let message):
@@ -146,31 +139,33 @@
         }
       }
 
-      private func exchange(_ command: Command) async throws -> Reply {
+      private func exchange(_ command: Command, deadline: ContinuousClock.Instant) async throws
+        -> WatchRelayReply
+      {
+        try Task.checkCancellation()
         guard let session, session.activationState == .activated, session.isReachable else {
           throw InferenceError.providerUnavailable(
             id: "companion-iphone", reason: "The iPhone became unreachable.")
         }
         let data = try JSONEncoder().encode(command)
-        guard data.count <= Self.messageLimit else {
+        guard data.count <= WatchRelayEventQueue.messageLimit else {
           throw InferenceError.invalidRequest(
             "This conversation is too large for the Watch relay. Start a new chat.")
         }
-        let (replies, continuation) = AsyncThrowingStream<Data, Error>.makeStream()
-        session.sendMessageData(
-          data,
-          replyHandler: { data in
-            continuation.yield(data)
-            continuation.finish()
-          },
-          errorHandler: { error in continuation.finish(throwing: error) }
-        )
-        var iterator = replies.makeAsyncIterator()
-        guard let reply = try await iterator.next() else {
-          try Task.checkCancellation()
-          throw InferenceError.invalidResponse("The iPhone relay sent no reply.")
+        let rpc = WatchRelayRPC()
+        Self.send(data, over: session, rpc: rpc)
+        let reply = try await rpc.value(until: deadline)
+        guard reply.count <= WatchRelayEventQueue.messageLimit else {
+          throw InferenceError.invalidResponse("The iPhone relay reply exceeded its size limit.")
         }
-        return try JSONDecoder().decode(Reply.self, from: reply)
+        return try JSONDecoder().decode(WatchRelayReply.self, from: reply)
+      }
+
+      private nonisolated static func send(
+        _ data: Data, over session: WCSession, rpc: WatchRelayRPC
+      ) {
+        session.sendMessageData(
+          data, replyHandler: rpc.replyHandler, errorHandler: rpc.errorHandler)
       }
     #endif
 
@@ -204,34 +199,35 @@
         let callback = ReplyCallback(send: replyHandler)
         Task { @MainActor in
           do {
-            guard data.count <= Self.messageLimit else {
+            guard data.count <= WatchRelayEventQueue.messageLimit else {
               throw InferenceError.invalidRequest(
                 "The Watch relay request exceeded its size limit.")
             }
             let reply = try await handle(JSONDecoder().decode(Command.self, from: data))
-            let encoded = try JSONEncoder().encode(reply)
-            guard encoded.count <= Self.messageLimit else {
+            let encoded = try WatchRelayEventQueue.encode(reply)
+            guard encoded.count <= WatchRelayEventQueue.messageLimit else {
               clearJob()
               throw InferenceError.invalidResponse(
                 "The iPhone relay reply exceeded its size limit.")
             }
             callback.send(encoded)
           } catch {
-            let errorReply = Reply.failure(String(error.localizedDescription.prefix(512)))
+            let errorReply = WatchRelayReply.failure(
+              String(error.localizedDescription.unicodeScalars.prefix(512)))
             // Encoding one bounded Swift string has no fallible values.
             callback.send((try? JSONEncoder().encode(errorReply)) ?? Data())
           }
         }
       }
 
-      private func handle(_ command: Command) async throws -> Reply {
+      private func handle(_ command: Command) async throws -> WatchRelayReply {
         switch command {
         case .probe:
           guard job == nil else { return .failure("The iPhone relay is serving another request.") }
           guard let checkPhone else { return .failure("The iPhone app has no local backend.") }
           switch await checkPhone() {
           case .available: return .ready
-          case .unavailable(let reason): return .failure(String(reason.prefix(512)))
+          case .unavailable(let reason): return .failure(String(reason.unicodeScalars.prefix(512)))
           }
         case .start(let id, let request):
           guard let handleRequest else { return .failure("The iPhone app has no local backend.") }
@@ -244,17 +240,19 @@
           return .batch([], done: false)
         case .poll(let id):
           guard let job, job.id == id else { return .failure("The iPhone relay request expired.") }
-          let done = job.done
           // Deliver already generated tokens before surfacing an inference error.
           if job.events.isEmpty, let failure = job.failure {
             clearJob()
             return .failure(failure)
           }
-          let events = Array(job.events.prefix(32))
-          self.job?.events.removeFirst(events.count)
-          let lastBatch = done && job.failure == nil && events.count == job.events.count
-          if lastBatch { clearJob() }
-          return .batch(events, done: lastBatch)
+          var queue = job.events
+          let reply = try queue.takeBatch(done: job.done && job.failure == nil)
+          if case .batch(_, done: true) = reply {
+            clearJob()
+          } else {
+            self.job?.events = queue
+          }
+          return reply
         case .cancel(let id):
           if job?.id == id { clearJob() }
           return .batch([], done: true)
@@ -280,10 +278,12 @@
             for try await event in handleRequest(request) {
               try Task.checkCancellation()
               guard self?.job?.id == id else { return }
-              self?.job?.events.append(event)
+              try self?.job?.events.append(event)
             }
           } catch {
-            if self?.job?.id == id { self?.job?.failure = error.localizedDescription }
+            if self?.job?.id == id {
+              self?.job?.failure = String(error.localizedDescription.unicodeScalars.prefix(512))
+            }
           }
           if self?.job?.id == id { self?.job?.done = true }
         }

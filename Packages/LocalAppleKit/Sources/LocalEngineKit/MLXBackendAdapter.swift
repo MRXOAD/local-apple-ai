@@ -19,7 +19,7 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
   public var loadedModelID: String? { get async { await currentModel() } }
 
   private let descriptor: ModelDescriptor
-  private let capability: DeviceCapability
+  private let capability: @Sendable () -> DeviceCapability
   private let policy: MemoryBudgetPolicy
   private let currentModel: @Sendable () async -> String?
   private let generate: @Sendable (InferenceRequest, MLXMemoryConfiguration) -> InferenceStream
@@ -28,6 +28,19 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
   public init(
     model: ModelDescriptor,
     capability: DeviceCapability,
+    policy: MemoryBudgetPolicy = MemoryBudgetPolicy(),
+    loadedModelID: @escaping @Sendable () async -> String?,
+    generate: @escaping @Sendable (InferenceRequest, MLXMemoryConfiguration) -> InferenceStream,
+    unload: @escaping @Sendable (UnloadReason) async -> Void
+  ) {
+    self.init(
+      model: model, capability: { capability }, policy: policy, loadedModelID: loadedModelID,
+      generate: generate, unload: unload)
+  }
+
+  public init(
+    model: ModelDescriptor,
+    capability: @escaping @Sendable () -> DeviceCapability,
     policy: MemoryBudgetPolicy = MemoryBudgetPolicy(),
     loadedModelID: @escaping @Sendable () async -> String?,
     generate: @escaping @Sendable (InferenceRequest, MLXMemoryConfiguration) -> InferenceStream,
@@ -52,6 +65,7 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
 
   public func stream(_ request: InferenceRequest) -> InferenceStream {
     makeInferenceStream { continuation in
+      let capability = capability()
       try request.validate()
       if case .unavailable(let reason) = availability(for: capability) {
         throw InferenceError.providerUnavailable(id: id, reason: reason)

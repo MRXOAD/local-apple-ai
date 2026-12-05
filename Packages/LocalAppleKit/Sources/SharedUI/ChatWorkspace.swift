@@ -6,6 +6,7 @@
   import LocalEngineKit
   import Observation
   import SwiftUI
+  import os
 
   public struct EndpointSettings: Codable, Equatable, Sendable {
     public var baseURL: String
@@ -47,6 +48,8 @@
     @ObservationIgnored private let engineSetup: Task<[any LLMProvider], Error>
     @ObservationIgnored private let defaults: UserDefaults
     @ObservationIgnored private let secrets: any SecretStore
+    @ObservationIgnored private let watchLocal: OSAllocatedUnfairLock<Bool>
+    @ObservationIgnored private let readCapability: @Sendable () -> DeviceCapability
     @ObservationIgnored private let httpTransport = URLSessionStreamTransport()
     @ObservationIgnored private var localProviders: [any LLMProvider] = []
     @ObservationIgnored private var endpointProviders: [InferenceTier: OpenAICompatibleProvider] =
@@ -60,20 +63,31 @@
     #endif
 
     /// The app supplies any optional MLX or GGUF adapters here.
-    public init(platform: ApplePlatform, localBackends: [any LocalInferenceBackend] = []) {
+    public init(
+      platform: ApplePlatform,
+      localBackends: [any LocalInferenceBackend] = [],
+      makeLocalBackends: (@escaping @Sendable () -> DeviceCapability) ->
+        [any LocalInferenceBackend] =
+        { _ in [] }
+    ) {
       let defaults = UserDefaults.standard
-      let capability = DeviceCapability.current(
-        platform: platform,
-        supportsFoundationModels: FoundationModelsBackend.supportsCurrentOS,
-        allowExperimentalWatchLocal: platform == .watchOS
-          && defaults.bool(forKey: "experimentalWatchLocal")
-      )
+      let watchLocal = OSAllocatedUnfairLock(
+        initialState: platform == .watchOS && defaults.bool(forKey: "experimentalWatchLocal"))
+      let readCapability: @Sendable () -> DeviceCapability = {
+        DeviceCapability.current(
+          platform: platform,
+          supportsFoundationModels: FoundationModelsBackend.supportsCurrentOS,
+          allowExperimentalWatchLocal: watchLocal.withLock { $0 }
+        )
+      }
+      let capability = readCapability()
+      let backends = localBackends + makeLocalBackends(readCapability)
       let registry = LocalEngineRegistry()
       let setup = Task {
         if [.iOS, .iPadOS, .macOS].contains(platform) {
           try await registry.register(FoundationModelsBackend())
         }
-        for backend in localBackends { try await registry.register(backend) }
+        for backend in backends { try await registry.register(backend) }
         return await registry.providers()
       }
 
@@ -81,6 +95,8 @@
       self.capability = capability
       self.defaults = defaults
       self.registry = registry
+      self.watchLocal = watchLocal
+      self.readCapability = readCapability
       engineSetup = setup
       secrets = KeychainSecretStore(service: "LocalAppleAI.inference")
       chat = ChatViewModel(
@@ -94,7 +110,7 @@
               let probe = InferenceRequest(messages: [
                 .init(role: .user, content: "Availability check")
               ])
-              _ = try await router.route(probe, policy: .localOnly, capability: capability)
+              _ = try await router.route(probe, policy: .localOnly, capability: readCapability())
               return .available
             } catch {
               return .unavailable(reason: error.localizedDescription)
@@ -104,7 +120,7 @@
             makeInferenceStream { continuation in
               let router = InferenceRouter(providers: try await setup.value)
               let decision = try await router.route(
-                request, policy: .localOnly, capability: capability)
+                request, policy: .localOnly, capability: readCapability())
               for try await event in decision.provider.stream(request) {
                 try Task.checkCancellation()
                 continuation.yield(event)
@@ -184,10 +200,8 @@
     public func setExperimentalWatchLocal(_ enabled: Bool) {
       guard platform == .watchOS else { return }
       defaults.set(enabled, forKey: "experimentalWatchLocal")
-      capability = DeviceCapability(
-        platform: .watchOS, physicalMemoryBytes: capability.physicalMemoryBytes,
-        allowExperimentalWatchLocal: enabled
-      )
+      watchLocal.withLock { $0 = enabled }
+      capability = readCapability()
       refreshRoutes()
     }
 

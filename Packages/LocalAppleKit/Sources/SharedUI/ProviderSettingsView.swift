@@ -30,7 +30,7 @@
               "Experimental watch-local",
               isOn: Binding(
                 get: { workspace.capability.allowExperimentalWatchLocal },
-                set: workspace.setExperimentalWatchLocal
+                set: { value in workspace.setExperimentalWatchLocal(value) }
               ))
           } footer: {
             Text("Requires an installed watchOS backend.")
@@ -64,13 +64,13 @@
           TextField("Base URL", text: $settings.baseURL)
             #if os(iOS) || os(tvOS) || os(watchOS)
               .textInputAutocapitalization(.never)
-              .autocorrectionDisabled()
             #endif
+            .autocorrectionDisabled()
           TextField("Model ID", text: $settings.modelID)
             #if os(iOS) || os(tvOS) || os(watchOS)
               .textInputAutocapitalization(.never)
-              .autocorrectionDisabled()
             #endif
+            .autocorrectionDisabled()
           Picker("API", selection: $settings.style) {
             ForEach(OpenAIAPIStyle.allCases) { style in Text(style.displayName).tag(style) }
           }

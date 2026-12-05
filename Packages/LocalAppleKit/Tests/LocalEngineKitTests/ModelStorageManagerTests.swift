@@ -77,6 +77,30 @@ struct ModelStorageManagerTests {
     }
   }
 
+  @Test func manifestRejectsCaseFoldedDuplicates() async throws {
+    let root = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let storage = ModelStorageManager(rootURL: root)
+    let directory = try await storage.modelDirectory(for: "sample", create: true)
+    try Data([1]).write(to: directory.appendingPathComponent("one.bin"))
+    let manifest = try await storage.manifest(for: "sample")
+    let entry = try #require(manifest.files.first)
+    let duplicate = ModelFileManifest.Entry(
+      relativePath: "ONE.BIN", byteCount: entry.byteCount, sha256: entry.sha256)
+    await #expect(
+      throws: ModelStorageManager.StorageError.manifestMismatch(
+        "Expected a nonempty manifest with case-insensitively unique paths.")
+    ) {
+      try await storage.verify(.init(files: [entry, duplicate]), for: "sample")
+    }
+    await #expect(
+      throws: ModelStorageManager.StorageError.manifestMismatch(
+        "The directory contains files absent from the manifest.")
+    ) {
+      try await storage.verify(.init(files: [duplicate]), for: "sample")
+    }
+  }
+
   private func makeTempDirectory() throws -> URL {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(
       UUID().uuidString, isDirectory: true)

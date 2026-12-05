@@ -93,7 +93,7 @@ public struct OpenAIStreamEventDecoder: Sendable {
       isFinished = true
       events.append(.finished(reason))
       return events
-    case "response.failed", "error": throw InferenceError.serverError(code: nil)
+    case "response.failed", "error": throw InferenceError.serverError(code: event.publicCode)
     case nil: throw InferenceError.invalidResponse("A Responses event omitted its type.")
     default: return []  // Lifecycle, tool arguments, and metadata are outside the text stream.
     }
@@ -127,9 +127,11 @@ private struct ServerErrorPayload: Decodable {
     }
   }
 
+  private enum CodingKeys: String, CodingKey { case code }
+
   init(from decoder: any Decoder) throws {
-    let container = try decoder.singleValueContainer()
-    code = (try? container.decode([String: String].self))?["code"]
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    code = try? container.decodeIfPresent(String.self, forKey: .code)
   }
 }
 
@@ -200,4 +202,16 @@ private struct ResponseEvent: Decodable {
   let delta: String?
   let response: Response?
   let error: ServerErrorPayload?
+  let publicCode: String?
+
+  private enum CodingKeys: String, CodingKey { case type, delta, response, error }
+
+  init(from decoder: any Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    type = try container.decodeIfPresent(String.self, forKey: .type)
+    delta = try container.decodeIfPresent(String.self, forKey: .delta)
+    response = try container.decodeIfPresent(Response.self, forKey: .response)
+    error = try container.decodeIfPresent(ServerErrorPayload.self, forKey: .error)
+    publicCode = try ServerErrorPayload(from: decoder).publicCode
+  }
 }
