@@ -45,6 +45,13 @@ let package = Package(
     .testTarget(
       name: "LocalEngineKitTests", dependencies: ["LocalEngineKit", "CoreKit"],
       swiftSettings: testSettings),
+    .testTarget(
+      name: "CompanionSyncKitTests", dependencies: ["CompanionSyncKit", "CoreKit"],
+      swiftSettings: testSettings),
+    .testTarget(
+      name: "SharedUITests",
+      dependencies: ["SharedUI", "CoreKit", "CloudProviderKit", "LocalEngineKit"],
+      swiftSettings: testSettings),
   ],
   swiftLanguageModes: [.v6]
 )

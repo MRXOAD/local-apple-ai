@@ -7,11 +7,16 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   package:
     runs-on: macos-26
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Check Swift formatting and plists
         run: |
           git ls-files -z -- '*.swift' | xargs -0 xcrun swift-format lint --strict
@@ -20,11 +25,12 @@ jobs:
         working-directory: Packages/LocalAppleKit
         run: |
           swift --version
-          swift build
+          swift build -Xswiftc -warnings-as-errors
           swift test
 
   apps:
     runs-on: macos-26
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -38,8 +44,10 @@ jobs:
           - platform: watchOS
             destination: generic/platform=watchOS Simulator
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Generate the Xcode project
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
           brew install xcodegen
           xcodegen generate

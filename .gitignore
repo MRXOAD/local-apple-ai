@@ -17,6 +17,9 @@ build/
 .swiftpm/
 Packages/**/.build/
 Packages/**/.swiftpm/
+Packages/LocalAppleRuntimes/
+Vendor/
+*.xcframework
 
 # Local model weights & caches (never commit weights)
 *.gguf

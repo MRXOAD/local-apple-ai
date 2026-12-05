@@ -1,6 +1,6 @@
 # LocalEngineKit runtime integration
 
-The base package includes `FoundationModelsBackend` for Apple's system model and two adapter contracts. The app registers optional drivers through `ChatWorkspace(platform:localBackends:)`, and `LocalEngineRegistry` lets one backend generate at a time. It releases a resident plugin before switching models, on memory pressure, or when the app goes to the background. The Apple system backend releases its request-scoped session. The OS owns Apple's model weights.
+The base package includes `FoundationModelsBackend` for Apple's system model and two adapter contracts. Register optional drivers through `ChatWorkspace(platform:makeLocalBackends:)` and pass the supplied capability reader to each adapter so runtime settings and process memory are checked when generation starts. `LocalEngineRegistry` lets one backend generate at a time and releases the resident plugin before switching models, on memory pressure, or when the app goes to the background. The Apple system backend releases its request-scoped session. The OS owns Apple's model weights.
 
 ## SwiftPM example
 
@@ -45,6 +45,31 @@ let package = Package(
 ```
 
 The versioned [MLX LM manifest](https://github.com/ml-explore/mlx-swift-lm/blob/3.32.3/Package.swift) declares the products and integration traits. The [llama.cpp XCFramework guide](https://github.com/ggml-org/llama.cpp/blob/master/docs/xcframework.md) documents the release archive and checksum. For a local archive, replace the URL and checksum declaration with `.binaryTarget(name: "llama", path: "Vendor/llama.xcframework")` after checking the archive and unpacking it under the driver package. Use full Xcode for the optional runtimes and verify the platform slices and deployment targets of any replacement archive.
+
+Merge these entries into the corresponding `project.yml` keys and keep the existing dependencies on each target. Add only the products built by your local driver package, then regenerate with `xcodegen generate`.
+
+```yaml
+packages:
+  LocalAppleRuntimes:
+    path: Packages/LocalAppleRuntimes
+targets:
+  LocalAppleAI-iOS:
+    dependencies:
+      - package: LocalAppleRuntimes
+        product: MLXDriver
+      - package: LocalAppleRuntimes
+        product: GGUFDriver
+  LocalAppleAI-macOS:
+    dependencies:
+      - package: LocalAppleRuntimes
+        product: MLXDriver
+      - package: LocalAppleRuntimes
+        product: GGUFDriver
+  LocalAppleAI-tvOS:
+    dependencies:
+      - package: LocalAppleRuntimes
+        product: GGUFDriver
+```
 
 ## Driver contract
 
