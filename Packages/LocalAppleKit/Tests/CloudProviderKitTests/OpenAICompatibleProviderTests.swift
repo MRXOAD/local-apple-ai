@@ -126,6 +126,47 @@ struct OpenAICompatibleProviderTests {
     }
   }
 
+  @Test(arguments: ["https://provider.example/v1/../api", "https://provider.example/%2e%2e/api"])
+  func rejectsParentDirectorySegments(_ url: String) throws {
+    #expect(throws: InferenceError.self) {
+      try OpenAICompatibleProvider(
+        id: "test", displayName: "Test", tier: .cloud, baseURL: #require(URL(string: url)),
+        modelID: "model", style: .responses, secretStore: InMemorySecretStore(),
+        transport: StubTransport(body: "")
+      )
+    }
+  }
+
+  @Test func preservesCustomVersionedBasePath() async throws {
+    let transport = StubTransport(body: "data: [DONE]\n\n")
+    let provider = try OpenAICompatibleProvider(
+      id: "test", displayName: "Test", tier: .cloud,
+      baseURL: #require(URL(string: "https://provider.example/v1beta/openai/")),
+      modelID: "model", style: .chatCompletions, secretStore: InMemorySecretStore(),
+      transport: transport)
+    #expect(try await collect(provider.stream(request)) == [.finished(.stop)])
+    #expect(
+      await transport.lastRequest?.url?.path == "/v1beta/openai/chat/completions")
+  }
+
+  @Test func urlSessionTransportPreservesFramingAndSplitUTF8() async throws {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [ChunkProtocol.self]
+    configuration.timeoutIntervalForResource = 2
+    let session = URLSession(configuration: configuration)
+    defer { session.invalidateAndCancel() }
+    let url = try #require(URL(string: "https://provider.example"))
+    let response = try await URLSessionStreamTransport(session: session)
+      .stream(for: URLRequest(url: url))
+    defer { response.cancel() }
+    #expect(response.statusCode == 200)
+    var parser = SSELineParser()
+    var events: [ServerSentEvent] = []
+    for try await chunk in response.body { events += try parser.consume(chunk) }
+    #expect(events == [.init(data: "一"), .init(data: "second")])
+    #expect(try parser.finish() == nil)
+  }
+
   private func makeProvider(
     _ transport: StubTransport, style: OpenAIAPIStyle, tier: InferenceTier = .cloud,
     secret: String? = nil, requireKey: Bool = false
@@ -150,6 +191,29 @@ struct OpenAICompatibleProviderTests {
     for try await event in stream { events.append(event) }
     return events
   }
+}
+
+private final class ChunkProtocol: URLProtocol, @unchecked Sendable {
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+  override func startLoading() {
+    guard let url = request.url,
+      let response = HTTPURLResponse(
+        url: url, statusCode: 200, httpVersion: nil,
+        headerFields: ["Content-Type": "text/event-stream"])
+    else {
+      client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+      return
+    }
+    client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+    let wire = Array("data: 一\r\n\r\ndata: second\r\n\r\n".utf8)
+    client?.urlProtocol(self, didLoad: Data(wire.prefix(7)))
+    client?.urlProtocol(self, didLoad: Data(wire.dropFirst(7)))
+    client?.urlProtocolDidFinishLoading(self)
+  }
+
+  override func stopLoading() {}
 }
 
 private actor StubTransport: HTTPStreamTransport {

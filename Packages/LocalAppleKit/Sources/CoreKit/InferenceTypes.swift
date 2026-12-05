@@ -143,6 +143,7 @@ public protocol LLMProvider: Sendable {
   var tier: InferenceTier { get }
   var supportedPlatforms: Set<ApplePlatform> { get }
   var model: ModelDescriptor? { get }
+  var isModelResident: Bool { get async }
 
   func availability(for capability: DeviceCapability) async -> ProviderAvailability
   func availability(for request: InferenceRequest, on capability: DeviceCapability) async
@@ -152,6 +153,7 @@ public protocol LLMProvider: Sendable {
 
 extension LLMProvider {
   public var model: ModelDescriptor? { nil }
+  public var isModelResident: Bool { get async { false } }
 
   public func availability(for request: InferenceRequest, on capability: DeviceCapability) async
     -> ProviderAvailability
@@ -175,5 +177,77 @@ public func makeInferenceStream(
       }
     }
     continuation.onTermination = { _ in producer.cancel() }
+  }
+}
+
+/// Flushes adjacent deltas at a display-friendly cadence, including partial output on failure.
+public func consumeInferenceBatches(
+  _ stream: InferenceStream,
+  apply: @escaping @Sendable ([InferenceStreamEvent]) async -> Void
+) async throws {
+  let buffer = InferenceDeltaBuffer()
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    group.addTask {
+      while !Task.isCancelled {
+        do { try await Task.sleep(for: .milliseconds(33)) } catch { return }
+        let batch = await buffer.drain()
+        if !batch.isEmpty { await apply(batch) }
+      }
+    }
+    let result: Result<Void, any Error>
+    do {
+      for try await event in stream {
+        await buffer.append(event)
+        try Task.checkCancellation()
+      }
+      result = .success(())
+    } catch {
+      result = .failure(error)
+    }
+    group.cancelAll()
+    try await group.waitForAll()
+    let pending = await buffer.drain()
+    if !pending.isEmpty { await apply(pending) }
+    try result.get()
+  }
+}
+
+private actor InferenceDeltaBuffer {
+  private var events: [InferenceStreamEvent] = []
+  private var text = ""
+  private var reasoning = ""
+
+  func append(_ event: InferenceStreamEvent) {
+    switch event {
+    case .token(let delta):
+      if !reasoning.isEmpty {
+        events.append(.reasoning(reasoning))
+        reasoning = ""
+      }
+      text += delta
+    case .reasoning(let delta):
+      if !text.isEmpty {
+        events.append(.token(text))
+        text = ""
+      }
+      reasoning += delta
+    case .usage, .finished:
+      flushDeltas()
+      events.append(event)
+    }
+  }
+
+  func drain() -> [InferenceStreamEvent] {
+    flushDeltas()
+    let pending = events
+    events = []
+    return pending
+  }
+
+  private func flushDeltas() {
+    if !text.isEmpty { events.append(.token(text)) }
+    if !reasoning.isEmpty { events.append(.reasoning(reasoning)) }
+    text = ""
+    reasoning = ""
   }
 }

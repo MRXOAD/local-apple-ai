@@ -1,5 +1,9 @@
 import Foundation
 
+#if os(iOS) || os(tvOS) || os(watchOS)
+  import os
+#endif
+
 #if canImport(Metal) && !os(watchOS)
   import Metal
 #endif
@@ -11,6 +15,7 @@ public enum ApplePlatform: String, CaseIterable, Codable, Sendable {
 public struct DeviceCapability: Equatable, Sendable {
   public let platform: ApplePlatform
   public let physicalMemoryBytes: UInt64
+  public let availableProcessMemoryBytes: UInt64?
   public let supportsFoundationModels: Bool
   public let supportsMetal: Bool
   public let allowExperimentalWatchLocal: Bool
@@ -18,12 +23,14 @@ public struct DeviceCapability: Equatable, Sendable {
   public init(
     platform: ApplePlatform,
     physicalMemoryBytes: UInt64,
+    availableProcessMemoryBytes: UInt64? = nil,
     supportsFoundationModels: Bool = false,
     supportsMetal: Bool = false,
     allowExperimentalWatchLocal: Bool = false
   ) {
     self.platform = platform
     self.physicalMemoryBytes = physicalMemoryBytes
+    self.availableProcessMemoryBytes = availableProcessMemoryBytes
     self.supportsFoundationModels = supportsFoundationModels
     self.supportsMetal = supportsMetal
     self.allowExperimentalWatchLocal = allowExperimentalWatchLocal
@@ -39,9 +46,15 @@ public struct DeviceCapability: Equatable, Sendable {
     #else
       let supportsMetal = false
     #endif
+    #if os(iOS) || os(tvOS) || os(watchOS)
+      let headroom: UInt64? = UInt64(os_proc_available_memory())
+    #else
+      let headroom: UInt64? = nil
+    #endif
     return Self(
       platform: platform,
       physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+      availableProcessMemoryBytes: headroom,
       supportsFoundationModels: supportsFoundationModels,
       supportsMetal: supportsMetal,
       allowExperimentalWatchLocal: allowExperimentalWatchLocal

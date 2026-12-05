@@ -51,7 +51,9 @@ public struct MemoryBudgetPolicy: Sendable {
   public func rejectionReason(
     for model: ModelDescriptor,
     on device: DeviceCapability,
-    request: InferenceRequest
+    request: InferenceRequest,
+    modelIsResident: Bool = false,
+    additionalMemoryBytes: UInt64 = 0
   ) -> String? {
     let budget = budget(for: device)
     if device.platform == .watchOS && !device.allowExperimentalWatchLocal {
@@ -73,6 +75,14 @@ public struct MemoryBudgetPolicy: Sendable {
       else {
         return "The model exceeds this device's model memory or parameter budget."
       }
+      if let headroom = device.availableProcessMemoryBytes {
+        let weightBytes = modelIsResident ? 0 : UInt64(ram) * 1_048_576
+        let safetyMargin: UInt64 = (device.platform == .watchOS ? 16 : 64) * 1_048_576
+        let reserved = weightBytes + safetyMargin
+        guard reserved <= headroom, additionalMemoryBytes <= headroom - reserved else {
+          return "There is insufficient process memory headroom to run this model safely."
+        }
+      }
       if device.platform == .tvOS || device.platform == .watchOS {
         guard model.quantization != .systemManaged,
           model.quantization.rawValue <= budget.recommendedQuantization.rawValue
@@ -84,6 +94,7 @@ public struct MemoryBudgetPolicy: Sendable {
     case .openAICompatible, .companionRelay:
       return "An on-device route requires a local backend."
     }
+    if model.backendKind == .foundationModels { return nil }
     let contextCap = min(budget.maxContextLength, model.recommendedContextLength)
     guard contextCap > 0, (request.contextLength ?? contextCap) <= contextCap,
       (request.maxOutputTokens ?? 0) < contextCap

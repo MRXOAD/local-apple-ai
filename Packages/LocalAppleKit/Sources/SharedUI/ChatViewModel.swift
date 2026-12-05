@@ -7,6 +7,7 @@ import Observation
 public final class ChatViewModel {
   private var providers: [any LLMProvider] = []
   private var capability: DeviceCapability
+  @ObservationIgnored private let readCapability: (@Sendable () -> DeviceCapability)?
   @ObservationIgnored private var streamTask: Task<Void, Never>?
 
   public private(set) var conversations: [Conversation]
@@ -14,17 +15,22 @@ public final class ChatViewModel {
   public private(set) var routeDecision: RoutingDecision?
   public private(set) var errorMessage: String?
   public private(set) var finishReason: FinishReason?
+  public private(set) var tokenUsage: TokenUsage?
   public private(set) var isGenerating = false
 
   public var draft = ""
   public var policy: RoutingPolicy
 
-  public init(capability: DeviceCapability, policy: RoutingPolicy = .preferLocal) {
+  public init(
+    capability: DeviceCapability, policy: RoutingPolicy = .preferLocal,
+    readCapability: (@Sendable () -> DeviceCapability)? = nil
+  ) {
     let initial = Conversation()
     conversations = [initial]
     selectedConversationID = initial.id
     self.capability = capability
     self.policy = policy
+    self.readCapability = readCapability
   }
 
   public var messages: [ChatMessage] {
@@ -70,6 +76,7 @@ public final class ChatViewModel {
     routeDecision = nil
     errorMessage = nil
     finishReason = nil
+    tokenUsage = nil
   }
 
   public func send() {
@@ -91,23 +98,23 @@ public final class ChatViewModel {
       messages: history, maxOutputTokens: capability.platform == .watchOS ? 256 : nil)
     let router = InferenceRouter(providers: providers)
     let policy = policy
-    let capability = capability
+    let capability = readCapability?() ?? capability
 
     draft = ""
     routeDecision = nil
     errorMessage = nil
     finishReason = nil
+    tokenUsage = nil
     isGenerating = true
 
     streamTask = Task { [weak self] in
-      defer { self?.endTurn(conversation: conversation, replyIndex: replyIndex, prompt: prompt) }
+      defer { self?.endTurn(conversation: conversation, replyIndex: replyIndex) }
       do {
         let decision = try await router.route(request, policy: policy, capability: capability)
         try Task.checkCancellation()
         self?.routeDecision = decision
-        for try await event in decision.provider.stream(request) {
-          try Task.checkCancellation()
-          self?.apply(event, conversation: conversation, replyIndex: replyIndex)
+        try await consumeInferenceBatches(decision.provider.stream(request)) { [weak self] events in
+          await self?.apply(events, conversation: conversation, replyIndex: replyIndex)
         }
       } catch is CancellationError {
         return
@@ -119,25 +126,29 @@ public final class ChatViewModel {
 
   public func cancel() { streamTask?.cancel() }
 
-  private func apply(_ event: InferenceStreamEvent, conversation: Int, replyIndex: Int) {
-    switch event {
-    case .token(let text): conversations[conversation].messages[replyIndex].content += text
-    case .reasoning(let text):
-      var reasoning = conversations[conversation].messages[replyIndex].reasoning ?? ""
-      reasoning += text
-      conversations[conversation].messages[replyIndex].reasoning = reasoning
-    case .usage: break
-    case .finished(let reason): finishReason = reason
+  private func apply(_ events: [InferenceStreamEvent], conversation: Int, replyIndex: Int) {
+    var reply = conversations[conversation].messages[replyIndex]
+    var changed = false
+    for event in events {
+      switch event {
+      case .token(let text):
+        reply.content += text
+        changed = true
+      case .reasoning(let text):
+        if reply.reasoning == nil { reply.reasoning = "" }
+        reply.reasoning?.append(text)
+        changed = true
+      case .usage(let usage): tokenUsage = usage
+      case .finished(let reason): finishReason = reason
+      }
     }
+    if changed { conversations[conversation].messages[replyIndex] = reply }
   }
 
-  private func endTurn(conversation: Int, replyIndex: Int, prompt: String) {
-    if conversations[conversation].messages[replyIndex].content.isEmpty {
-      conversations[conversation].messages.removeLast(2)
-      draft = prompt
-      if conversations[conversation].messages.isEmpty {
-        conversations[conversation].title = "New chat"
-      }
+  private func endTurn(conversation: Int, replyIndex: Int) {
+    let reply = conversations[conversation].messages[replyIndex]
+    if reply.content.isEmpty, reply.reasoning?.isEmpty != false {
+      conversations[conversation].messages.removeLast()
     }
     isGenerating = false
     streamTask = nil

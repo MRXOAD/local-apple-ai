@@ -97,41 +97,126 @@ public actor FoundationModelsBackend: LocalInferenceBackend {
       _ request: InferenceRequest,
       into continuation: InferenceStream.Continuation
     ) async throws {
-      guard let prompt = request.messages.last?.content else {
+      guard let lastMessage = request.messages.last else {
         throw InferenceError.invalidRequest("Enter a prompt.")
       }
+      let model = SystemLanguageModel.default
+      var systemWindow = ModelCatalog.appleSystem.recommendedContextLength
+      #if compiler(>=6.3)
+        if #available(iOS 26.4, macOS 26.4, *) { systemWindow = model.contextSize }
+      #endif
+      let context = min(request.contextLength ?? systemWindow, systemWindow)
+      let output = request.maxOutputTokens ?? min(512, max(1, context / 4))
+      guard output < context else { throw contextError }
+      let inputLimit = context - output
+
       let instructions = request.messages.filter { $0.role == .system }
-      var entries: [Transcript.Entry] = []
+      var instructionEntries: [Transcript.Entry] = []
       if !instructions.isEmpty {
         let segments = instructions.map { Transcript.Segment.text(.init(content: $0.content)) }
-        entries.append(.instructions(.init(segments: segments, toolDefinitions: [])))
+        instructionEntries.append(.instructions(.init(segments: segments, toolDefinitions: [])))
       }
-      for message in request.messages.dropLast() {
-        let segments: [Transcript.Segment] = [.text(.init(content: message.content))]
-        switch message.role {
-        case .system: break
-        case .user: entries.append(.prompt(.init(segments: segments, options: GenerationOptions())))
-        case .assistant: entries.append(.response(.init(assetIDs: [], segments: segments)))
+      let history = request.messages.dropLast().filter { $0.role != .system }
+      let userStarts = history.indices.filter { history[$0].role == .user }
+      var first = 0
+      var end = userStarts.count
+      var entries = instructionEntries
+      let lastEntry = transcriptEntry(lastMessage)
+      guard
+        try await fits(
+          entries + [lastEntry], model: model, limit: inputLimit,
+          messages: instructions + [lastMessage])
+      else { throw contextError }
+      while first < end {
+        try Task.checkCancellation()
+        let middle = first + (end - first) / 2
+        let suffix = history[userStarts[middle]...]
+        let candidate = instructionEntries + suffix.map(transcriptEntry)
+        if try await fits(
+          candidate + [lastEntry], model: model, limit: inputLimit,
+          messages: instructions + suffix + [lastMessage])
+        {
+          entries = candidate
+          end = middle
+        } else {
+          first = middle + 1
         }
       }
-      let session = LanguageModelSession(transcript: Transcript(entries: entries))
+      let session = LanguageModelSession(model: model, transcript: Transcript(entries: entries))
       var options = GenerationOptions()
-      options.maximumResponseTokens = request.maxOutputTokens
+      options.maximumResponseTokens = output
 
       var previous = ""
-      for try await snapshot in session.streamResponse(to: Prompt(prompt), options: options) {
-        try Task.checkCancellation()
-        guard snapshot.content.utf8.starts(with: previous.utf8) else {
-          throw InferenceError.invalidResponse(
-            "The Apple system model revised text already delivered to the stream.")
+      do {
+        for try await snapshot in session.streamResponse(
+          to: Prompt(lastMessage.content), options: options)
+        {
+          try Task.checkCancellation()
+          guard snapshot.content.utf8.starts(with: previous.utf8) else {
+            throw InferenceError.invalidResponse(
+              "The Apple system model revised text already delivered to the stream.")
+          }
+          let delta = String(
+            decoding: snapshot.content.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
+          if !delta.isEmpty { continuation.yield(.token(delta)) }
+          previous = snapshot.content
         }
-        let delta = String(
-          decoding: snapshot.content.utf8.dropFirst(previous.utf8.count), as: UTF8.self)
-        if !delta.isEmpty { continuation.yield(.token(delta)) }
-        previous = snapshot.content
+      } catch {
+        #if compiler(>=6.4)
+          if #available(iOS 27.0, macOS 27.0, *) {
+            if case .contextSizeExceeded? = error as? LanguageModelError { throw contextError }
+            throw error
+          }
+        #endif
+        if isLegacyContextError(error) { throw contextError }
+        throw error
       }
       try Task.checkCancellation()
       continuation.yield(.finished(.stop))
+    }
+
+    private static var contextError: InferenceError {
+      .invalidRequest(
+        "The Apple system model’s context is full. Shorten your message, start a new chat, or lower the output limit."
+      )
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    @available(iOS, obsoleted: 27.0)
+    @available(macOS, obsoleted: 27.0)
+    private static func isLegacyContextError(_ error: any Error) -> Bool {
+      if case .exceededContextWindowSize? = error as? LanguageModelSession.GenerationError {
+        return true
+      }
+      return false
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private static func transcriptEntry(_ message: ChatMessage) -> Transcript.Entry {
+      let segments: [Transcript.Segment] = [.text(.init(content: message.content))]
+      if message.role == .assistant {
+        return .response(.init(assetIDs: [], segments: segments))
+      }
+      return .prompt(.init(segments: segments, options: GenerationOptions()))
+    }
+
+    @available(iOS 26.0, macOS 26.0, *)
+    private static func fits(
+      _ entries: [Transcript.Entry], model: SystemLanguageModel, limit: Int,
+      messages: [ChatMessage]
+    ) async throws -> Bool {
+      #if compiler(>=6.3)
+        if #available(iOS 26.4, macOS 26.4, *) {
+          return try await model.tokenCount(for: entries) <= limit
+        }
+      #endif
+      var remaining = limit - 32
+      for message in messages {
+        let bytes = message.content.utf8.count
+        guard remaining >= 12, bytes <= remaining - 12 else { return false }
+        remaining -= 12 + bytes
+      }
+      return true
     }
   #endif
 }

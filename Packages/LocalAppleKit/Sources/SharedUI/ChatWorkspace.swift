@@ -29,7 +29,23 @@
     }
 
     fileprivate func account(for tier: InferenceTier, url: URL) -> String {
+      guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+        return legacyAccount(for: tier, url: url)
+      }
+      parts.scheme = parts.scheme?.lowercased()
+      parts.host = parts.host?.lowercased()
+      var path = parts.percentEncodedPath
+      while path.last == "/" { path.removeLast() }
+      parts.percentEncodedPath = path
+      return "\(tier.rawValue)/\(parts.string ?? url.absoluteString)"
+    }
+
+    fileprivate func legacyAccount(for tier: InferenceTier, url: URL) -> String {
       "\(tier.rawValue)/\(url.absoluteString)"
+    }
+
+    func sendsKeyOverHTTP(tier: InferenceTier) -> Bool {
+      tier == .lan && requiresAPIKey && (try? parsedURL().scheme?.lowercased()) == "http"
     }
   }
 
@@ -50,6 +66,8 @@
     @ObservationIgnored private let secrets: any SecretStore
     @ObservationIgnored private let watchLocal: OSAllocatedUnfairLock<Bool>
     @ObservationIgnored private let readCapability: @Sendable () -> DeviceCapability
+    @ObservationIgnored private var preparation: Task<Void, Never>?
+    @ObservationIgnored private var endpointEdits: Set<InferenceTier> = []
     @ObservationIgnored private let httpTransport = URLSessionStreamTransport()
     @ObservationIgnored private var localProviders: [any LLMProvider] = []
     @ObservationIgnored private var endpointProviders: [InferenceTier: OpenAICompatibleProvider] =
@@ -66,11 +84,12 @@
     public init(
       platform: ApplePlatform,
       localBackends: [any LocalInferenceBackend] = [],
+      defaults: UserDefaults = .standard,
+      secrets: any SecretStore = KeychainSecretStore(service: "LocalAppleAI.inference"),
       makeLocalBackends: (@escaping @Sendable () -> DeviceCapability) ->
         [any LocalInferenceBackend] =
         { _ in [] }
     ) {
-      let defaults = UserDefaults.standard
       let watchLocal = OSAllocatedUnfairLock(
         initialState: platform == .watchOS && defaults.bool(forKey: "experimentalWatchLocal"))
       let readCapability: @Sendable () -> DeviceCapability = {
@@ -98,9 +117,10 @@
       self.watchLocal = watchLocal
       self.readCapability = readCapability
       engineSetup = setup
-      secrets = KeychainSecretStore(service: "LocalAppleAI.inference")
+      self.secrets = secrets
       chat = ChatViewModel(
-        capability: capability, policy: platform == .tvOS ? .preferLAN : .preferLocal)
+        capability: capability, policy: platform == .tvOS ? .preferLAN : .preferLocal,
+        readCapability: readCapability)
 
       #if canImport(WatchConnectivity) && os(iOS)
         relay = WatchConnectivityRelay(
@@ -142,35 +162,62 @@
     }
 
     public func prepare() async {
+      if let preparation {
+        await preparation.value
+        return
+      }
+      let task = Task { await restore() }
+      preparation = task
+      await task.value
+    }
+
+    private func restore() async {
+      var errors: [String] = []
       do {
         localProviders = try await engineSetup.value
       } catch {
-        startupError = error.localizedDescription
+        errors.append(error.localizedDescription)
       }
       for tier in [InferenceTier.lan, .cloud] where tier != .lan || platform != .watchOS {
         guard let data = defaults.data(forKey: settingsKey(for: tier)) else { continue }
         do {
           let settings = try JSONDecoder().decode(EndpointSettings.self, from: data)
-          endpointProviders[tier] = try makeProvider(
-            settings, tier: tier, url: settings.parsedURL())
           endpointSettings[tier] = settings
+          let url = try settings.parsedURL()
+          let provider = try makeProvider(settings, tier: tier, url: url)
+          if settings.requiresAPIKey {
+            try await migrateCredential(settings, tier: tier, url: url)
+          }
+          endpointProviders[tier] = provider
         } catch {
-          startupError = "\(tier.displayName) settings: \(error.localizedDescription)"
+          errors.append("\(tier.displayName) settings: \(error.localizedDescription)")
         }
       }
+      startupError = errors.isEmpty ? nil : errors.joined(separator: "\n")
       refreshRoutes()
     }
 
     public func saveEndpoint(_ input: EndpointSettings, key: String, tier: InferenceTier)
       async throws
     {
+      await prepare()
+      try Task.checkCancellation()
+      try beginEndpointEdit(tier)
+      defer { endpointEdits.remove(tier) }
       let url = try input.parsedURL()
       let provider = try makeProvider(input, tier: tier, url: url)
       let data = try JSONEncoder().encode(input)
+      let account = input.account(for: tier, url: url)
+      let previous = endpointSettings[tier]
+      let previousURL = try? previous?.parsedURL()
+      let shouldRemovePrevious =
+        !input.requiresAPIKey
+        || previousURL.map { previous?.account(for: tier, url: $0) != account } == true
+      var replacedKey: String?
       if input.requiresAPIKey {
-        let account = input.account(for: tier, url: url)
+        replacedKey = try await secrets.secret(for: account)
         if key.isEmpty {
-          guard try await secrets.secret(for: account)?.isEmpty == false else {
+          guard replacedKey?.isEmpty == false else {
             throw InferenceError.invalidRequest("Enter an API key for this endpoint.")
           }
         } else {
@@ -180,6 +227,27 @@
           try await secrets.store(key, for: account)
         }
       }
+      do {
+        if shouldRemovePrevious, let previous, let previousURL {
+          try await removeCredential(previous, tier: tier, url: previousURL)
+        }
+      } catch {
+        let cleanupError = error
+        if input.requiresAPIKey, !key.isEmpty {
+          do {
+            if let replacedKey {
+              try await secrets.store(replacedKey, for: account)
+            } else {
+              try await secrets.removeSecret(for: account)
+            }
+          } catch {
+            throw InferenceError.invalidRequest(
+              "\(cleanupError.localizedDescription)\nCredential rollback failed. \(error.localizedDescription)"
+            )
+          }
+        }
+        throw cleanupError
+      }
       defaults.set(data, forKey: settingsKey(for: tier))
       endpointProviders[tier] = provider
       endpointSettings[tier] = input
@@ -187,14 +255,44 @@
     }
 
     public func removeEndpoint(_ tier: InferenceTier) async throws {
-      if let settings = endpointSettings[tier] {
-        let url = try settings.parsedURL()
-        try await secrets.removeSecret(for: settings.account(for: tier, url: url))
+      await prepare()
+      try Task.checkCancellation()
+      try beginEndpointEdit(tier)
+      defer { endpointEdits.remove(tier) }
+      if let settings = endpointSettings[tier], let url = try? settings.parsedURL() {
+        try await removeCredential(settings, tier: tier, url: url)
       }
       defaults.removeObject(forKey: settingsKey(for: tier))
       endpointProviders.removeValue(forKey: tier)
       endpointSettings.removeValue(forKey: tier)
       refreshRoutes()
+    }
+
+    private func beginEndpointEdit(_ tier: InferenceTier) throws {
+      guard endpointEdits.insert(tier).inserted else {
+        throw InferenceError.invalidRequest("This endpoint is already being updated.")
+      }
+    }
+
+    private func migrateCredential(_ settings: EndpointSettings, tier: InferenceTier, url: URL)
+      async throws
+    {
+      let account = settings.account(for: tier, url: url)
+      let legacy = settings.legacyAccount(for: tier, url: url)
+      guard account != legacy, let oldKey = try await secrets.secret(for: legacy) else { return }
+      if try await secrets.secret(for: account) == nil {
+        try await secrets.store(oldKey, for: account)
+      }
+      try await secrets.removeSecret(for: legacy)
+    }
+
+    private func removeCredential(_ settings: EndpointSettings, tier: InferenceTier, url: URL)
+      async throws
+    {
+      let account = settings.account(for: tier, url: url)
+      let legacy = settings.legacyAccount(for: tier, url: url)
+      if legacy != account { try await secrets.removeSecret(for: legacy) }
+      try await secrets.removeSecret(for: account)
     }
 
     public func setExperimentalWatchLocal(_ enabled: Bool) {

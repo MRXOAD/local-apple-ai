@@ -19,6 +19,7 @@ public struct GGUFRuntimePolicy: Equatable, Sendable {
     device: DeviceCapability,
     request: InferenceRequest,
     kvCacheBytesPerToken: Int,
+    modelIsResident: Bool = false,
     memoryPolicy: MemoryBudgetPolicy = MemoryBudgetPolicy()
   ) throws {
     try request.validate()
@@ -26,10 +27,6 @@ public struct GGUFRuntimePolicy: Equatable, Sendable {
       throw InferenceError.invalidRequest(
         "GGUF requires local model metadata and a positive KV byte cost per token.")
     }
-    if let reason = memoryPolicy.rejectionReason(for: model, on: device, request: request) {
-      throw InferenceError.invalidRequest(reason)
-    }
-
     let budget = memoryPolicy.budget(for: device)
     let kvBytes = UInt64(budget.kvCacheLimitMB) * 1_048_576
     let contextCap = min(
@@ -37,7 +34,16 @@ public struct GGUFRuntimePolicy: Equatable, Sendable {
       Int(clamping: kvBytes / UInt64(kvCacheBytesPerToken))
     )
     let context = request.contextLength ?? contextCap
-    guard context > 0, context <= contextCap, (request.maxOutputTokens ?? 0) < context else {
+    let validContext =
+      context > 0 && context <= contextCap && (request.maxOutputTokens ?? 0) < context
+    let kvAllocation = validContext ? UInt64(context) * UInt64(kvCacheBytesPerToken) : 0
+    if let reason = memoryPolicy.rejectionReason(
+      for: model, on: device, request: request, modelIsResident: modelIsResident,
+      additionalMemoryBytes: kvAllocation)
+    {
+      throw InferenceError.invalidRequest(reason)
+    }
+    guard validContext else {
       throw InferenceError.invalidRequest(
         "The GGUF KV budget allows at most \(contextCap) context tokens.")
     }
@@ -91,14 +97,14 @@ public struct LlamaCppBackendAdapter: LocalInferenceBackend {
     return .available
   }
 
-  public func availability(for request: InferenceRequest, on device: DeviceCapability)
+  public func availability(for request: InferenceRequest, on device: DeviceCapability) async
     -> ProviderAvailability
   {
     if case .unavailable(let reason) = availability(for: device) {
       return .unavailable(reason: reason)
     }
     do {
-      _ = try runtimePolicy(for: request, on: device)
+      _ = try await runtimePolicy(for: request, on: device)
       return .available
     } catch {
       return .unavailable(reason: error.localizedDescription)
@@ -111,7 +117,7 @@ public struct LlamaCppBackendAdapter: LocalInferenceBackend {
       if case .unavailable(let reason) = availability(for: capability) {
         throw InferenceError.providerUnavailable(id: id, reason: reason)
       }
-      let policy = try runtimePolicy(for: request, on: capability)
+      let policy = try await runtimePolicy(for: request, on: capability)
       for try await event in driver.stream(request, policy: policy) {
         try Task.checkCancellation()
         continuation.yield(event)
@@ -121,12 +127,14 @@ public struct LlamaCppBackendAdapter: LocalInferenceBackend {
 
   public func unload(reason: UnloadReason) async { await driver.unload(reason: reason) }
 
-  private func runtimePolicy(for request: InferenceRequest, on device: DeviceCapability) throws
+  private func runtimePolicy(for request: InferenceRequest, on device: DeviceCapability)
+    async throws
     -> GGUFRuntimePolicy
   {
     try GGUFRuntimePolicy(
       model: descriptor, device: device, request: request,
-      kvCacheBytesPerToken: driver.kvCacheBytesPerToken
+      kvCacheBytesPerToken: driver.kvCacheBytesPerToken,
+      modelIsResident: await isModelResident
     )
   }
 }

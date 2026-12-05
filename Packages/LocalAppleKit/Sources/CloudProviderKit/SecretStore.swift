@@ -55,16 +55,15 @@ public actor InMemorySecretStore: SecretStore {
 
     public func store(_ secret: String, for account: String) throws {
       let query = query(for: account)
-      let values = [kSecValueData as String: Data(secret.utf8)]
+      var values: [String: Any] = [kSecValueData as String: Data(secret.utf8)]
+      #if !os(macOS)
+        values[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+      #endif
       let updated = SecItemUpdate(query as CFDictionary, values as CFDictionary)
       if updated == errSecSuccess { return }
       guard updated == errSecItemNotFound else { throw KeychainError(status: updated) }
 
-      var item = query
-      item[kSecValueData as String] = Data(secret.utf8)
-      #if !os(macOS)
-        item[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-      #endif
+      let item = query.merging(values) { _, value in value }
       let inserted = SecItemAdd(item as CFDictionary, nil)
       if inserted == errSecDuplicateItem {
         let retried = SecItemUpdate(query as CFDictionary, values as CFDictionary)
@@ -86,6 +85,7 @@ public actor InMemorySecretStore: SecretStore {
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
         kSecAttrAccount as String: account,
+        kSecAttrSynchronizable as String: kCFBooleanFalse as Any,
       ]
     }
   }

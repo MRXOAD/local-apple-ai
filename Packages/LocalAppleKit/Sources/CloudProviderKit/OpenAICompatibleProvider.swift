@@ -144,21 +144,36 @@ public struct OpenAICompatibleProvider: LLMProvider {
     guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
       let host = parts.host, !host.isEmpty, let scheme = parts.scheme?.lowercased(),
       scheme == "https" || (scheme == "http" && tier == .lan),
-      parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil
+      parts.user == nil, parts.password == nil, parts.query == nil, parts.fragment == nil,
+      parts.port.map({ (1...65_535).contains($0) }) ?? true
     else {
       throw InferenceError.invalidRequest(
         "Enter a base URL without credentials or a query. Cloud endpoints require HTTPS.")
     }
-    let path = url.path.split(separator: "/")
+    let path = parts.path.split(separator: "/")
+    guard !path.contains(".."), !parts.path.contains("\\") else {
+      throw InferenceError.invalidRequest("The base URL cannot contain parent-directory segments.")
+    }
     guard path.suffix(2) != ["chat", "completions"], path.last != "responses" else {
       throw InferenceError.invalidRequest(
         "Enter the base URL through /v1, without the inference endpoint path.")
     }
-    let api = path.last == "v1" ? url : url.appendingPathComponent("v1")
+    let api = path.contains(where: Self.isVersionSegment) ? url : url.appendingPathComponent("v1")
     switch style {
     case .responses: return api.appendingPathComponent("responses")
     case .chatCompletions:
       return api.appendingPathComponent("chat").appendingPathComponent("completions")
+    }
+  }
+
+  private static func isVersionSegment(_ segment: Substring) -> Bool {
+    let bytes = segment.utf8
+    guard bytes.first == 118, let first = bytes.dropFirst().first, (48...57).contains(first) else {
+      return false
+    }
+    return bytes.dropFirst().allSatisfy { byte in
+      (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte)
+        || byte == 45 || byte == 46 || byte == 95
     }
   }
 

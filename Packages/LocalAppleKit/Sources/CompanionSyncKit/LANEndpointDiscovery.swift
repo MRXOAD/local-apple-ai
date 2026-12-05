@@ -21,56 +21,75 @@
     public private(set) var issues: [String: String] = [:]
 
     @ObservationIgnored private let serviceTypes: [String]
-    @ObservationIgnored private var browsers: [NWBrowser] = []
-    @ObservationIgnored private var runID: UUID?
+    @ObservationIgnored private var browsers: [String: (id: UUID, browser: NWBrowser)] = [:]
 
     public init(serviceTypes: [String] = defaultServiceTypes) {
       self.serviceTypes = serviceTypes
     }
 
     public func start() {
-      guard browsers.isEmpty else { return }
+      for type in serviceTypes { start(type: type) }
+    }
+
+    public func retry(type: String) {
+      guard canRetry(type: type) else { return }
+      start(type: type)
+    }
+
+    public func canRetry(type: String) -> Bool {
+      serviceTypes.contains(type) && browsers[type] == nil
+    }
+
+    private func start(type: String) {
+      guard browsers[type] == nil else { return }
       let id = UUID()
-      runID = id
-      issues = [:]
-      for serviceType in serviceTypes {
-        let browser = NWBrowser(for: .bonjour(type: serviceType, domain: "local."), using: .tcp)
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-          // The browser delivers callbacks on its start queue, DispatchQueue.main.
-          MainActor.assumeIsolated { self?.setServices(results, type: serviceType, runID: id) }
-        }
-        browser.stateUpdateHandler = { [weak self] state in
-          MainActor.assumeIsolated {
-            guard let self, self.runID == id else { return }
-            switch state {
-            case .waiting(let error), .failed(let error):
-              self.issues[serviceType] = error.localizedDescription
-            case .ready: self.issues.removeValue(forKey: serviceType)
-            default: break
-            }
+      let browser = NWBrowser(for: .bonjour(type: type, domain: "local."), using: .tcp)
+      browser.browseResultsChangedHandler = { @Sendable [weak self] results, _ in
+        MainActor.assumeIsolated { self?.setServices(results, type: type, runID: id) }
+      }
+      browser.stateUpdateHandler = { @Sendable [weak self] state in
+        MainActor.assumeIsolated {
+          guard let self, self.browsers[type]?.id == id else { return }
+          switch state {
+          case .waiting(let error):
+            self.issues[type] = error.localizedDescription
+          case .failed(let error):
+            self.issues[type] = error.localizedDescription
+            self.browsers.removeValue(forKey: type)?.browser.cancel()
+            self.services.removeAll { $0.type == type }
+          case .ready: self.issues.removeValue(forKey: type)
+          default: break
           }
         }
-        browsers.append(browser)
-        browser.start(queue: .main)
       }
+      issues.removeValue(forKey: type)
+      browsers[type] = (id, browser)
+      browser.start(queue: .main)
     }
 
     public func stop() {
-      runID = nil
-      for browser in browsers { browser.cancel() }
+      let active = browsers.values
       browsers.removeAll()
+      for entry in active { entry.browser.cancel() }
       services.removeAll()
       issues.removeAll()
     }
 
     /// Resolves the advertised SRV hostname and port. The caller chooses whether to use the URL.
     public func resolve(_ service: Service) async throws -> URL {
-      guard case .service(let name, let type, let domain, let interface) = service.endpoint else {
+      try Task.checkCancellation()
+      guard let browserID = browsers[service.type]?.id, services.contains(service),
+        case .service(let name, let type, let domain, let interface) = service.endpoint
+      else {
         throw InferenceError.invalidRequest("Choose an advertised Bonjour service.")
       }
       let (results, continuation) = AsyncThrowingStream<URL, Error>.makeStream()
-      let callback = ResolveCallback(continuation: continuation)
+      let callback = Unmanaged.passRetained(ResolveCallback(continuation: continuation))
       var reference: DNSServiceRef?
+      defer {
+        if let reference { DNSServiceRefDeallocate(reference) }
+        callback.release()
+      }
       let status = DNSServiceResolve(
         &reference, 0, UInt32(clamping: interface?.index ?? 0), name, type, domain,
         { _, _, _, error, _, hostname, port, _, _, context in
@@ -81,28 +100,19 @@
             reply.finish(throwing: DiscoveryError.resolveFailed(error))
             return
           }
-          var components = URLComponents()
-          components.scheme = "http"
-          components.host = String(cString: hostname).trimmingCharacters(
-            in: CharacterSet(charactersIn: "."))
-          components.port = Int(UInt16(bigEndian: port))
-          components.path = "/v1"
-          if let url = components.url {
+          do {
+            let url = try BonjourAddress.endpoint(
+              host: String(cString: hostname), port: Int(UInt16(bigEndian: port)))
             reply.yield(url)
             reply.finish()
-          } else {
-            reply.finish(
-              throwing: InferenceError.invalidResponse("Bonjour returned an invalid hostname."))
+          } catch {
+            reply.finish(throwing: error)
           }
         },
-        Unmanaged.passUnretained(callback).toOpaque()
+        callback.toOpaque()
       )
       guard status == kDNSServiceErr_NoError, let reference else {
         throw DiscoveryError.resolveFailed(status)
-      }
-      defer {
-        DNSServiceRefDeallocate(reference)
-        withExtendedLifetime(callback) {}
       }
       let scheduled = DNSServiceSetDispatchQueue(reference, .main)
       guard scheduled == kDNSServiceErr_NoError else {
@@ -115,11 +125,15 @@
       defer { deadline.cancel() }
       var iterator = results.makeAsyncIterator()
       guard let url = try await iterator.next() else { throw CancellationError() }
+      try Task.checkCancellation()
+      guard browsers[service.type]?.id == browserID, services.contains(service) else {
+        throw InferenceError.invalidResponse("The Bonjour service is no longer available.")
+      }
       return url
     }
 
     private func setServices(_ results: Set<NWBrowser.Result>, type: String, runID id: UUID) {
-      guard runID == id else { return }
+      guard browsers[type]?.id == id else { return }
       let found = results.compactMap { result -> Service? in
         guard case .service(let name, _, let domain, _) = result.endpoint else { return nil }
         return Service(name: name, type: type, domain: domain, endpoint: result.endpoint)

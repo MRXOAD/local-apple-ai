@@ -87,7 +87,15 @@ public struct InferenceRouter: Sendable {
       if let preferredID = request.preferredLocalModelID, model.id != preferredID {
         return "The requested local model is not served by this provider."
       }
-      if let reason = memoryPolicy.rejectionReason(for: model, on: device, request: request) {
+      let resident =
+        if device.availableProcessMemoryBytes != nil {
+          await provider.isModelResident
+        } else {
+          false
+        }
+      if let reason = memoryPolicy.rejectionReason(
+        for: model, on: device, request: request, modelIsResident: resident)
+      {
         return reason
       }
     }

@@ -11,7 +11,7 @@ public actor LocalEngineRegistry {
   private var resident: (any LocalInferenceBackend)?
   private var generation: Task<Void, Error>?
   private var running = false
-  private var evicting = false
+  private var eviction: Task<Void, Never>?
   private var evictionEpoch: UInt64 = 0
 
   public init() {}
@@ -40,17 +40,39 @@ public actor LocalEngineRegistry {
   }
 
   public func unloadIfNeeded(reason: UnloadReason) async {
-    guard !evicting else { return }
-    evicting = true
     evictionEpoch &+= 1
-    defer { evicting = false }
+    await beginEviction(reason: reason).value
+  }
 
+  private func beginEviction(reason: UnloadReason) -> Task<Void, Never> {
+    if let eviction { return eviction }
     let activeGeneration = generation
-    activeGeneration?.cancel()
-    _ = await activeGeneration?.result
     let backend = resident
+    activeGeneration?.cancel()
     resident = nil
-    await backend?.unload(reason: reason)
+    let task = Task {
+      _ = await activeGeneration?.result
+      await backend?.unload(reason: reason)
+      eviction = nil
+    }
+    eviction = task
+    return task
+  }
+
+  private var busy: Bool { running || eviction != nil }
+
+  private func availability(
+    of backend: any LocalInferenceBackend, for request: InferenceRequest?,
+    on capability: DeviceCapability
+  ) async -> ProviderAvailability {
+    guard !busy else { return .unavailable(reason: "The local engine is busy.") }
+    let result: ProviderAvailability
+    if let request {
+      result = await backend.availability(for: request, on: capability)
+    } else {
+      result = await backend.availability(for: capability)
+    }
+    return busy ? .unavailable(reason: "The local engine is busy.") : result
   }
 
   private func run(
@@ -59,7 +81,7 @@ public actor LocalEngineRegistry {
     into continuation: InferenceStream.Continuation
   ) async throws {
     try Task.checkCancellation()
-    guard !running, !evicting else {
+    guard !busy else {
       throw InferenceError.providerUnavailable(id: backend.id, reason: "The local engine is busy.")
     }
     running = true
@@ -67,8 +89,7 @@ public actor LocalEngineRegistry {
 
     let epoch = evictionEpoch
     if let previous = resident, previous.id != backend.id {
-      resident = nil
-      await previous.unload(reason: .modelSwitch)
+      await beginEviction(reason: .modelSwitch).value
     }
     try Task.checkCancellation()
     guard epoch == evictionEpoch else { throw CancellationError() }
@@ -100,14 +121,18 @@ public actor LocalEngineRegistry {
     var supportedPlatforms: Set<ApplePlatform> { backend.supportedPlatforms }
     var model: ModelDescriptor? { backend.model }
 
+    var isModelResident: Bool {
+      get async { await backend.isModelResident }
+    }
+
     func availability(for capability: DeviceCapability) async -> ProviderAvailability {
-      await backend.availability(for: capability)
+      await registry.availability(of: backend, for: nil, on: capability)
     }
 
     func availability(for request: InferenceRequest, on capability: DeviceCapability) async
       -> ProviderAvailability
     {
-      await backend.availability(for: request, on: capability)
+      await registry.availability(of: backend, for: request, on: capability)
     }
 
     func stream(_ request: InferenceRequest) -> InferenceStream {

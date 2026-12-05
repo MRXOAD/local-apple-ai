@@ -19,6 +19,7 @@ struct TVRootView: View {
           if let route = workspace.chat.routeDecision {
             RouteBadgeView(decision: route, showsDetails: true)
           }
+          if let usage = workspace.chat.tokenUsage { TokenUsageView(usage: usage) }
           ChatComposerView(chat: workspace.chat)
           RoutingPolicyPicker(chat: workspace.chat, platform: .tvOS)
           #if canImport(Network) && canImport(dnssd)

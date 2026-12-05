@@ -28,26 +28,55 @@ public struct URLSessionStreamTransport: HTTPStreamTransport {
   private let session: URLSession
 
   public init(session: URLSession? = nil) {
-    self.session = session ?? URLSession(configuration: .ephemeral)
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.timeoutIntervalForRequest = 60
+    configuration.timeoutIntervalForResource = 600
+    self.session = session ?? URLSession(configuration: configuration)
   }
 
   public func stream(for request: URLRequest) async throws -> HTTPStreamResponse {
-    let (bytes, response) = try await session.bytes(for: request, delegate: RejectRedirects())
-    let task = bytes.task
-    guard let http = response as? HTTPURLResponse else {
+    let (headers, headerContinuation) = AsyncThrowingStream<URLResponse, Error>.makeStream()
+    let (body, bodyContinuation) = AsyncThrowingStream<Data, Error>.makeStream(
+      bufferingPolicy: .bufferingOldest(64))
+    let task = session.dataTask(with: request)
+    task.delegate = StreamDelegate(headers: headerContinuation, body: bodyContinuation)
+    bodyContinuation.onTermination = { @Sendable [weak task] _ in task?.cancel() }
+    do {
+      let response = try await withTaskCancellationHandler {
+        try Task.checkCancellation()
+        task.resume()
+        var iterator = headers.makeAsyncIterator()
+        let response = try await iterator.next()
+        try Task.checkCancellation()
+        guard let http = response as? HTTPURLResponse else {
+          throw InferenceError.invalidResponse("The endpoint did not return an HTTP response.")
+        }
+        return http
+      } onCancel: {
+        task.cancel()
+      }
+      return HTTPStreamResponse(
+        statusCode: response.statusCode,
+        contentType: response.value(forHTTPHeaderField: "Content-Type"),
+        body: body, cancel: { task.cancel() })
+    } catch {
       task.cancel()
-      throw InferenceError.invalidResponse("The endpoint did not return an HTTP response.")
+      throw error
     }
-    let chunks = URLSessionChunks(bytes: bytes.makeAsyncIterator())
-    return HTTPStreamResponse(
-      statusCode: http.statusCode,
-      contentType: http.value(forHTTPHeaderField: "Content-Type"),
-      body: AsyncThrowingStream(unfolding: { try await chunks.next() }),
-      cancel: { task.cancel() }
-    )
   }
 
-  private final class RejectRedirects: NSObject, URLSessionTaskDelegate {
+  private final class StreamDelegate: NSObject, URLSessionDataDelegate {
+    let headers: AsyncThrowingStream<URLResponse, Error>.Continuation
+    let body: AsyncThrowingStream<Data, Error>.Continuation
+
+    init(
+      headers: AsyncThrowingStream<URLResponse, Error>.Continuation,
+      body: AsyncThrowingStream<Data, Error>.Continuation
+    ) {
+      self.headers = headers
+      self.body = body
+    }
+
     func urlSession(
       _ session: URLSession,
       task: URLSessionTask,
@@ -57,26 +86,40 @@ public struct URLSessionStreamTransport: HTTPStreamTransport {
     ) {
       completionHandler(nil)
     }
-  }
-}
 
-private actor URLSessionChunks {
-  private var bytes: URLSession.AsyncBytes.Iterator?
-
-  init(bytes: URLSession.AsyncBytes.Iterator) { self.bytes = bytes }
-
-  func next() async throws -> Data? {
-    guard var iterator = bytes else {
-      throw InferenceError.invalidResponse("An HTTP stream supports a single reader.")
+    func urlSession(
+      _ session: URLSession,
+      dataTask: URLSessionDataTask,
+      didReceive response: URLResponse,
+      completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+      headers.yield(response)
+      headers.finish()
+      completionHandler(.allow)
     }
-    bytes = nil
-    defer { bytes = iterator }
-    var chunk = Data()
-    while let byte = try await iterator.next() {
-      chunk.append(byte)
-      // Preserve blank lines and bound the work before handing data to the SSE parser.
-      if byte == 10 || byte == 13 || chunk.count == 4_096 { break }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+      let chunkSize = 16_384
+      for offset in stride(from: 0, to: data.count, by: chunkSize) {
+        let index = data.startIndex + offset
+        let chunk = data.subdata(in: index..<min(index + chunkSize, data.endIndex))
+        switch body.yield(chunk) {
+        case .enqueued: continue
+        case .dropped:
+          body.finish(
+            throwing: InferenceError.invalidResponse("The HTTP stream exceeded its buffer limit."))
+          return
+        case .terminated: return
+        @unknown default: return
+        }
+      }
     }
-    return chunk.isEmpty ? nil : chunk
+
+    func urlSession(
+      _ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?
+    ) {
+      headers.finish(throwing: error)
+      body.finish(throwing: error)
+    }
   }
 }

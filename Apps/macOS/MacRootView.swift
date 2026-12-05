@@ -28,6 +28,9 @@ struct MacRootView: View {
           if let route = workspace.chat.routeDecision {
             GroupBox("Selected route") { RouteBadgeView(decision: route, showsDetails: true) }
           }
+          if let usage = workspace.chat.tokenUsage {
+            GroupBox("Token usage") { TokenUsageView(usage: usage) }
+          }
           GroupBox("Local memory") {
             VStack(alignment: .leading, spacing: 10) {
               MemoryBudgetView(budget: workspace.memoryBudget, loadedModel: workspace.loadedModel)

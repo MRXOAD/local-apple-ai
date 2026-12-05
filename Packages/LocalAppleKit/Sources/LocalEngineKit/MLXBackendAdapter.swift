@@ -63,14 +63,28 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
     return .available
   }
 
+  public func availability(for request: InferenceRequest, on capability: DeviceCapability) async
+    -> ProviderAvailability
+  {
+    if case .unavailable(let reason) = availability(for: capability) {
+      return .unavailable(reason: reason)
+    }
+    let resident = await isModelResident
+    let cacheBytes = resident ? 0 : UInt64(policy.budget(for: capability).mlxCacheLimitBytes)
+    if let reason = policy.rejectionReason(
+      for: descriptor, on: capability, request: request,
+      modelIsResident: resident, additionalMemoryBytes: cacheBytes)
+    {
+      return .unavailable(reason: reason)
+    }
+    return .available
+  }
+
   public func stream(_ request: InferenceRequest) -> InferenceStream {
     makeInferenceStream { continuation in
       let capability = capability()
       try request.validate()
-      if case .unavailable(let reason) = availability(for: capability) {
-        throw InferenceError.providerUnavailable(id: id, reason: reason)
-      }
-      if let reason = policy.rejectionReason(for: descriptor, on: capability, request: request) {
+      if case .unavailable(let reason) = await availability(for: request, on: capability) {
         throw InferenceError.providerUnavailable(id: id, reason: reason)
       }
       let config = MLXMemoryConfiguration(

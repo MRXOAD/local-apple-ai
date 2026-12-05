@@ -108,11 +108,14 @@
     private var field: some View {
       #if os(watchOS) || os(tvOS)
         TextField("Dictate or type a message", text: $chat.draft)
+          .submitLabel(.send)
+          .onSubmit { chat.send() }
           .disabled(chat.isGenerating)
       #else
         TextField("Message", text: $chat.draft, axis: .vertical)
           .lineLimit(1...5)
           .textFieldStyle(.roundedBorder)
+          .onSubmit { chat.send() }
           .disabled(chat.isGenerating)
       #endif
     }
@@ -173,11 +176,7 @@
             .foregroundStyle(.secondary)
         }
         ForEach(messages) { message in
-          if message.content.isEmpty && message.reasoning == nil {
-            ProgressView().accessibilityLabel("Waiting for a reply")
-          } else {
-            MessageBubbleView(message: message)
-          }
+          bubble(for: message)
         }
         if let error = chat.errorMessage {
           Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red).font(.callout)
@@ -192,6 +191,28 @@
         }
       }
       .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder
+    private func bubble(for message: ChatMessage) -> some View {
+      let pending = chat.isGenerating && message.id == chat.messages.last?.id
+      #if os(tvOS) || os(watchOS)
+        if message.content.isEmpty {
+          if pending {
+            ProgressView().accessibilityLabel("Waiting for a reply")
+          } else {
+            Text("No text reply").font(.caption).foregroundStyle(.secondary)
+          }
+        } else {
+          MessageBubbleView(message: message)
+        }
+      #else
+        if pending && message.content.isEmpty && message.reasoning == nil {
+          ProgressView().accessibilityLabel("Waiting for a reply")
+        } else {
+          MessageBubbleView(message: message)
+        }
+      #endif
     }
   }
 
@@ -208,6 +229,9 @@
               .padding()
             Color.clear.frame(height: 0).id("chat-end")
           }
+          #if os(iOS)
+            .scrollDismissesKeyboard(.interactively)
+          #endif
           .onChange(of: chat.messages.last?.content) { _, _ in
             proxy.scrollTo("chat-end", anchor: .bottom)
           }
@@ -215,6 +239,9 @@
         .safeAreaInset(edge: .bottom) {
           VStack(alignment: .leading, spacing: 8) {
             if let decision = chat.routeDecision { RouteBadgeView(decision: decision) }
+            #if os(iOS)
+              if let usage = chat.tokenUsage { TokenUsageView(usage: usage) }
+            #endif
             ChatComposerView(chat: chat)
           }
           .padding()

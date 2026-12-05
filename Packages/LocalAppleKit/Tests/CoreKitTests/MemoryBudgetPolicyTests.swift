@@ -47,6 +47,24 @@ struct MemoryBudgetPolicyTests {
     let mac = DeviceCapability(platform: .macOS, physicalMemoryBytes: 17_179_869_184)
     #expect(policy.rejectionReason(for: mlx, on: mac, request: request)?.contains("Metal") == true)
   }
+
+  @Test func processHeadroomAccountsForNewWeightsAndRetainsSafetyMargin() throws {
+    let model = try #require(ModelCatalog.starter.first { $0.estimatedMemoryMB == 256 })
+    let request = InferenceRequest(messages: [.init(role: .user, content: "Hello")])
+    let limited = DeviceCapability(
+      platform: .iOS, physicalMemoryBytes: 8 * 1_073_741_824,
+      availableProcessMemoryBytes: 256 * 1_048_576)
+    #expect(
+      policy.rejectionReason(for: model, on: limited, request: request)?.contains("headroom")
+        == true)
+    #expect(
+      policy.rejectionReason(for: model, on: limited, request: request, modelIsResident: true)
+        == nil)
+    #expect(
+      policy.rejectionReason(
+        for: model, on: limited, request: request, modelIsResident: true,
+        additionalMemoryBytes: 200 * 1_048_576)?.contains("headroom") == true)
+  }
 }
 
 private struct BudgetCase: Sendable {

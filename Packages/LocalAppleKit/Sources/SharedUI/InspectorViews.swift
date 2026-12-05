@@ -3,6 +3,20 @@
   import LocalEngineKit
   import SwiftUI
 
+  public struct TokenUsageView: View {
+    public let usage: TokenUsage
+
+    public init(usage: TokenUsage) { self.usage = usage }
+
+    public var body: some View {
+      Text(
+        "\(usage.inputTokens.formatted()) input · \(usage.outputTokens.formatted()) output tokens"
+      )
+      .font(.caption)
+      .foregroundStyle(.secondary)
+    }
+  }
+
   public struct ModelCatalogView: View {
     public let models: [ModelDescriptor]
 

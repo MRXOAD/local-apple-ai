@@ -1,6 +1,7 @@
 import CoreKit
 import LocalEngineKit
 import Testing
+import os
 
 struct LocalEngineRegistryTests {
   private let request = InferenceRequest(messages: [.init(role: .user, content: "Hello")])
@@ -60,6 +61,55 @@ struct LocalEngineRegistryTests {
     }
     #expect(await registry.providers().count == 1)
   }
+
+  @Test func concurrentPressureWaitsForTheSameUnload() async throws {
+    let (release, releaseContinuation) = AsyncStream<Void>.makeStream()
+    let (started, startedContinuation) = AsyncStream<Void>.makeStream()
+    let registry = LocalEngineRegistry()
+    let backend = TestBackend(id: "suspended") {
+      startedContinuation.yield(())
+      for await _ in release { break }
+    }
+    try await registry.register(backend)
+    let provider = try #require(await registry.providers().first)
+    for try await _ in provider.stream(request) {}
+
+    let first = Task { await registry.unloadIfNeeded(reason: .memoryPressure) }
+    defer { releaseContinuation.finish() }
+    var startedIterator = started.makeAsyncIterator()
+    _ = await startedIterator.next()
+
+    let secondEntered = AsyncStream<Void>.makeStream()
+    let returned = OSAllocatedUnfairLock(initialState: false)
+    let second = Task {
+      await joinUnload(on: registry, entered: secondEntered.continuation, returned: returned)
+    }
+    var secondIterator = secondEntered.stream.makeAsyncIterator()
+    _ = await secondIterator.next()
+    let device = DeviceCapability(platform: .macOS, physicalMemoryBytes: 16_000_000_000)
+    #expect(
+      await provider.availability(for: request, on: device)
+        == .unavailable(reason: "The local engine is busy."))
+    #expect(!returned.withLock { $0 })
+    #expect(await backend.unloadReasons.isEmpty)
+
+    releaseContinuation.yield(())
+    await first.value
+    await second.value
+    #expect(returned.withLock { $0 })
+    #expect(await backend.unloadReasons == [.memoryPressure])
+    #expect(await provider.availability(for: request, on: device) == .available)
+  }
+
+  private func joinUnload(
+    on registry: isolated LocalEngineRegistry,
+    entered: AsyncStream<Void>.Continuation,
+    returned: OSAllocatedUnfairLock<Bool>
+  ) async {
+    entered.yield(())
+    await registry.unloadIfNeeded(reason: .memoryPressure)
+    returned.withLock { $0 = true }
+  }
 }
 
 private actor TestBackend: LocalInferenceBackend {
@@ -68,12 +118,16 @@ private actor TestBackend: LocalInferenceBackend {
   nonisolated let supportedPlatforms: Set<ApplePlatform> = Set(ApplePlatform.allCases)
   nonisolated let model: ModelDescriptor?
   nonisolated let holdsStream: Bool
+  let waitOnUnload: @Sendable () async -> Void
   private(set) var loadedModelID: String?
   private(set) var unloadReasons: [UnloadReason] = []
 
-  init(id: String, holdsStream: Bool = false) {
+  init(
+    id: String, holdsStream: Bool = false, waitOnUnload: @escaping @Sendable () async -> Void = {}
+  ) {
     self.id = id
     self.holdsStream = holdsStream
+    self.waitOnUnload = waitOnUnload
     model = ModelDescriptor(
       id: id, name: id, parameterBillions: 0.5, quantization: .q4,
       estimatedMemoryMB: 350, recommendedContextLength: 2_048, backendKind: .llamaCpp
@@ -91,7 +145,8 @@ private actor TestBackend: LocalInferenceBackend {
     }
   }
 
-  func unload(reason: UnloadReason) {
+  func unload(reason: UnloadReason) async {
+    await waitOnUnload()
     loadedModelID = nil
     unloadReasons.append(reason)
   }

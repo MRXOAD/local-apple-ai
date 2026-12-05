@@ -15,4 +15,10 @@ public protocol LocalInferenceBackend: LLMProvider {
 extension LocalInferenceBackend {
   public var tier: InferenceTier { .onDevice }
   public var estimatedFootprintMB: Int? { model?.estimatedMemoryMB }
+  public var isModelResident: Bool {
+    get async {
+      guard let model else { return false }
+      return await loadedModelID == model.id
+    }
+  }
 }

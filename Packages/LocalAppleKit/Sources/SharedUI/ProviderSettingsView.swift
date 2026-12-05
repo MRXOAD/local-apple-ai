@@ -38,21 +38,24 @@
         #endif
       }
       .navigationTitle("Providers")
+      .task { await workspace.prepare() }
     }
   }
 
   public struct EndpointSettingsView: View {
     private let workspace: ChatWorkspace
     private let tier: InferenceTier
+    private let discoveredURL: URL?
     @SwiftUIState private var settings: EndpointSettings
     @SwiftUIState private var key = ""
-    @SwiftUIState private var busy = false
+    @SwiftUIState private var updateTask: Task<Void, Never>?
     @SwiftUIState private var error: String?
     @SwiftUIState private var saved = false
 
     public init(workspace: ChatWorkspace, tier: InferenceTier, discoveredURL: URL? = nil) {
       self.workspace = workspace
       self.tier = tier
+      self.discoveredURL = discoveredURL
       var settings = workspace.endpointSettings[tier] ?? EndpointSettings(tier: tier)
       if let discoveredURL { settings.baseURL = discoveredURL.absoluteString }
       _settings = State(initialValue: settings)
@@ -76,6 +79,13 @@
           }
           Toggle("Require API key", isOn: $settings.requiresAPIKey)
           if settings.requiresAPIKey { SecureField("API key", text: $key) }
+          if settings.sendsKeyOverHTTP(tier: tier) {
+            Label(
+              "Plain HTTP sends your API key unencrypted. Use HTTPS to protect it.",
+              systemImage: "exclamationmark.triangle"
+            )
+            .foregroundStyle(.orange)
+          }
         }
         Button("Save endpoint", action: save)
         if workspace.endpointSettings[tier] != nil {
@@ -87,39 +97,68 @@
           Label("Endpoint saved", systemImage: "checkmark.circle")
         }
       }
-      .disabled(busy)
+      #if os(macOS)
+        .formStyle(.grouped)
+      #endif
+      .disabled(updateTask != nil)
       .navigationTitle(tier.displayName)
+      .onChange(of: workspace.endpointSettings[tier]) { old, new in
+        if updateTask == nil { syncSettings(from: old, to: new) }
+      }
+      .onDisappear { updateTask?.cancel() }
     }
 
     private func save() {
-      busy = true
+      let input = settings
+      let credential = key
+      update {
+        try await workspace.saveEndpoint(input, key: credential, tier: tier)
+        saved = true
+      }
+    }
+
+    private func remove() {
+      update {
+        try await workspace.removeEndpoint(tier)
+        settings = EndpointSettings(tier: tier)
+      }
+    }
+
+    private func update(_ operation: @escaping @MainActor () async throws -> Void) {
+      guard updateTask == nil else { return }
+      let baseline = workspace.endpointSettings[tier]
       error = nil
       saved = false
-      Task {
-        defer { busy = false }
+      updateTask = Task {
+        defer {
+          let latest = workspace.endpointSettings[tier]
+          if baseline != latest, !saved { syncSettings(from: baseline, to: latest) }
+          updateTask = nil
+        }
         do {
-          try await workspace.saveEndpoint(settings, key: key, tier: tier)
+          try await operation()
           key = ""
-          saved = true
+        } catch is CancellationError {
+          return
         } catch {
           self.error = error.localizedDescription
         }
       }
     }
 
-    private func remove() {
-      busy = true
-      error = nil
-      saved = false
-      Task {
-        defer { busy = false }
-        do {
-          try await workspace.removeEndpoint(tier)
-          settings = EndpointSettings(tier: tier)
-          key = ""
-        } catch {
-          self.error = error.localizedDescription
-        }
+    private func syncSettings(from old: EndpointSettings?, to new: EndpointSettings?) {
+      let defaults = EndpointSettings(tier: tier)
+      let prior = old ?? defaults
+      let latest = new ?? defaults
+      if discoveredURL == nil, settings.baseURL == prior.baseURL {
+        if settings.baseURL != latest.baseURL { key = "" }
+        settings.baseURL = latest.baseURL
+      }
+      if settings.modelID == prior.modelID { settings.modelID = latest.modelID }
+      if settings.style == prior.style { settings.style = latest.style }
+      if settings.requiresAPIKey == prior.requiresAPIKey {
+        settings.requiresAPIKey = latest.requiresAPIKey
+        if !latest.requiresAPIKey { key = "" }
       }
     }
   }

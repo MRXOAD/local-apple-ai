@@ -152,9 +152,9 @@
           throw InferenceError.invalidRequest(
             "This conversation is too large for the Watch relay. Start a new chat.")
         }
-        let rpc = WatchRelayRPC()
+        let rpc = WatchRelayRPC(deadline: deadline)
         Self.send(data, over: session, rpc: rpc)
-        let reply = try await rpc.value(until: deadline)
+        let reply = try await rpc.value()
         guard reply.count <= WatchRelayEventQueue.messageLimit else {
           throw InferenceError.invalidResponse("The iPhone relay reply exceeded its size limit.")
         }

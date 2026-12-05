@@ -31,6 +31,9 @@
         ForEach(discovery.issues.keys.sorted(), id: \.self) { type in
           if let issue = discovery.issues[type] {
             Label("\(type): \(issue)", systemImage: "exclamationmark.circle")
+            if discovery.canRetry(type: type) {
+              Button("Retry \(type)") { discovery.retry(type: type) }
+            }
           }
         }
         if let error { Label(error, systemImage: "exclamationmark.circle").foregroundStyle(.red) }
@@ -40,19 +43,26 @@
       }
       .navigationTitle("LAN servers")
       .onAppear { discovery.start() }
-      .onDisappear { discovery.stop() }
+      .onDisappear {
+        selection = nil
+        discovery.stop()
+      }
       .task(id: selection) {
         guard let selection else { return }
         error = nil
         do {
-          resolvedURL = try await discovery.resolve(selection)
+          let url = try await discovery.resolve(selection)
+          guard !Task.isCancelled, self.selection == selection else { return }
+          resolvedURL = url
+          self.selection = nil
           showEndpoint = true
-        } catch is CancellationError {
-          // Navigation stopped the lookup.
         } catch {
-          self.error = error.localizedDescription
+          guard self.selection == selection else { return }
+          self.selection = nil
+          if !Task.isCancelled, !(error is CancellationError) {
+            self.error = error.localizedDescription
+          }
         }
-        self.selection = nil
       }
       .navigationDestination(isPresented: $showEndpoint) {
         if let resolvedURL {

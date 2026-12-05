@@ -74,29 +74,38 @@ struct WatchRelayEventQueue {
 }
 
 struct WatchRelayRPC: Sendable {
+  private static let timeoutError = InferenceError.invalidResponse("The iPhone relay timed out.")
   private let replies: AsyncThrowingStream<Data, Error>
   private let continuation: AsyncThrowingStream<Data, Error>.Continuation
+  private let deadline: ContinuousClock.Instant
 
-  init() {
+  init(deadline: ContinuousClock.Instant) {
     (replies, continuation) = AsyncThrowingStream.makeStream(bufferingPolicy: .bufferingOldest(1))
+    self.deadline = deadline
   }
 
   var replyHandler: @Sendable (Data) -> Void {
-    { [continuation] reply in
+    { [continuation, deadline] reply in
+      guard ContinuousClock.now < deadline else {
+        continuation.finish(throwing: Self.timeoutError)
+        return
+      }
       continuation.yield(reply)
       continuation.finish()
     }
   }
 
   var errorHandler: @Sendable (any Error) -> Void {
-    { [continuation] error in continuation.finish(throwing: error) }
+    { [continuation, deadline] error in
+      continuation.finish(throwing: ContinuousClock.now < deadline ? error : Self.timeoutError)
+    }
   }
 
-  func value(until deadline: ContinuousClock.Instant) async throws -> Data {
-    let timeout = Task { [continuation] in
+  func value() async throws -> Data {
+    let timeout = Task { [continuation, deadline] in
       do {
         try await ContinuousClock().sleep(until: deadline)
-        continuation.finish(throwing: InferenceError.invalidResponse("The iPhone relay timed out."))
+        continuation.finish(throwing: Self.timeoutError)
       } catch {
         return
       }
