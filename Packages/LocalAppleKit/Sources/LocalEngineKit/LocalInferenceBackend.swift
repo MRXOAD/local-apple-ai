@@ -9,6 +9,8 @@ public protocol LocalInferenceBackend: LLMProvider {
   /// Estimated resident model footprint in MiB. `nil` when the OS manages the memory.
   var estimatedFootprintMB: Int? { get }
 
+  /// Use `makeInferenceStream` for asynchronous generation so the registry can drain the producer.
+  func stream(_ request: InferenceRequest) -> InferenceStream
   func unload(reason: UnloadReason) async
 }
 

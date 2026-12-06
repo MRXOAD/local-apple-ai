@@ -1,4 +1,5 @@
 import CoreKit
+import Foundation
 import LocalEngineKit
 import Testing
 
@@ -122,6 +123,7 @@ private struct LANStub: LLMProvider {
   let displayName = "LAN"
   let tier: InferenceTier = .lan
   let supportedPlatforms: Set<ApplePlatform> = [.tvOS]
+  let lanEndpoint = URL(string: "http://studio.local/v1")
 
   func availability(for capability: DeviceCapability) async -> ProviderAvailability { .available }
 

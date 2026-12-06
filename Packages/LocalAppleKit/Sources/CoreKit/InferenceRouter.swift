@@ -80,6 +80,9 @@ public struct InferenceRouter: Sendable {
     guard provider.supportedPlatforms.contains(device.platform) else {
       return "Unsupported on \(device.platform.rawValue)."
     }
+    if provider.tier == .lan, provider.lanEndpoint.map(LocalNetworkAddress.isLANEndpoint) != true {
+      return "A LAN provider requires a local or private-network endpoint."
+    }
     if provider.tier == .onDevice {
       guard let model = provider.model, model.tier == .onDevice else {
         return "The provider has no on-device model budget metadata."

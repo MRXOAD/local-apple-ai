@@ -6,6 +6,7 @@ public protocol LlamaCppRuntimeDriver: Sendable {
   /// Upper bound including alignment and all layers of K and V for this GGUF and cache type.
   var kvCacheBytesPerToken: Int { get }
 
+  /// Use `makeInferenceStream` for asynchronous generation so cancellation can drain the driver.
   func stream(_ request: InferenceRequest, policy: GGUFRuntimePolicy) -> InferenceStream
   func unload(reason: UnloadReason) async
 }
@@ -118,10 +119,8 @@ public struct LlamaCppBackendAdapter: LocalInferenceBackend {
         throw InferenceError.providerUnavailable(id: id, reason: reason)
       }
       let policy = try await runtimePolicy(for: request, on: capability)
-      for try await event in driver.stream(request, policy: policy) {
-        try Task.checkCancellation()
-        continuation.yield(event)
-      }
+      try Task.checkCancellation()
+      try await driver.stream(request, policy: policy).forward(to: continuation)
     }
   }
 

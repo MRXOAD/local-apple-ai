@@ -1,4 +1,5 @@
 import CoreKit
+import Foundation
 import Testing
 
 struct InferenceRouterTests {
@@ -106,6 +107,22 @@ struct InferenceRouterTests {
         == "phone")
   }
 
+  @Test(arguments: ["https://api.openai.com/v1", "http://169.254.169.254/v1"])
+  func localOnlyRejectsPublicLANProvidersBeforeProbing(_ endpoint: String) async throws {
+    let probes = ProbeCounter()
+    let url: URL = try #require(URL(string: endpoint))
+    let lan = Stub(id: "lan", tier: .lan, probes: probes, endpoint: url)
+    let router = InferenceRouter(providers: [lan])
+    do {
+      _ = try await router.route(request, policy: .localOnly, capability: device(.macOS))
+      Issue.record("Selected a LAN provider with a nonlocal endpoint.")
+    } catch let InferenceError.localOnlyUnavailable(trace) {
+      #expect(trace.last?.providerID == "lan")
+      #expect(trace.last?.reason.contains("private-network") == true)
+    }
+    #expect(await probes.count == 0)
+  }
+
   @Test func explicitNeverSubstitutesAndStillChecksEligibility() async throws {
     let tvOnly = Stub(id: "tv-server", tier: .lan, supportedPlatforms: [.tvOS])
     let router = InferenceRouter(providers: [tvOnly, Stub(id: "cloud", tier: .cloud)])
@@ -179,6 +196,8 @@ private struct Stub: LLMProvider {
   var supportedPlatforms: Set<ApplePlatform> = Set(ApplePlatform.allCases)
   var result: ProviderAvailability = .available
   var probes: ProbeCounter?
+  var endpoint: URL? = URL(string: "http://studio.local/v1")
+  var lanEndpoint: URL? { tier == .lan ? endpoint : nil }
 
   func availability(for capability: DeviceCapability) async -> ProviderAvailability {
     await probes?.recordProbe()

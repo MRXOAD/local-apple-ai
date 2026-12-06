@@ -37,6 +37,34 @@ struct ChatViewModelTests {
     #expect(chat.errorMessage == "Stream failed.")
   }
 
+  @Test(arguments: [true, false])
+  func whitespaceOutputAfterCancellationOrFailureDoesNotBreakTheNextTurn(_ cancel: Bool)
+    async throws
+  {
+    let (events, continuation) = InferenceStream.makeStream()
+    defer { continuation.finish() }
+    let chat = start(events)
+    continuation.yield(.token("\n\n"))
+    try await waitUntil { chat.messages.last?.content == "\n\n" }
+    if cancel {
+      chat.cancel()
+    } else {
+      continuation.finish(throwing: InferenceError.invalidResponse("Stream failed."))
+    }
+    try await waitUntil { !chat.isGenerating }
+    #expect(chat.messages.map(\.role) == [.user])
+    let followUp = InferenceStream {
+      $0.yield(.token("Follow-up reply"))
+      $0.finish()
+    }
+    chat.configure(providers: [StreamProvider(events: followUp)], capability: device)
+    chat.draft = "Try again"
+    chat.send()
+    try await waitUntil { !chat.isGenerating }
+    #expect(chat.messages.map(\.content) == ["Hello", "Try again", "Follow-up reply"])
+    #expect(chat.errorMessage == nil)
+  }
+
   @Test func recordsUsageAlongsideCoalescedDeltasAndFinishReason() async throws {
     let (events, continuation) = InferenceStream.makeStream()
     let chat = start(events)
@@ -146,6 +174,48 @@ struct ChatViewModelTests {
     #expect(await store.secret(for: nextAccount) == nil)
   }
 
+  @Test func preparationRetriesAKeychainReadFailureForAnAlreadyNormalizedAccount() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    var endpoint = EndpointSettings(tier: .cloud)
+    endpoint.modelID = "test"
+    defaults.set(try JSONEncoder().encode(endpoint), forKey: "endpoint.cloud")
+    let store = TemporarilyLockedStore(account: "cloud/https://api.openai.com/v1")
+    let workspace = ChatWorkspace(platform: .tvOS, defaults: defaults, secrets: store)
+
+    await workspace.prepare()
+    #expect(workspace.startupError != nil)
+    #expect(workspace.chat.providerChoices.isEmpty)
+    await store.unlock()
+    await workspace.prepare()
+    #expect(workspace.startupError == nil)
+    #expect(workspace.chat.providerChoices.map(\.id) == ["cloud"])
+  }
+
+  @Test func saveEndpointRecoversThePreviousLegacyKeyForTheSameCanonicalAccount() async throws {
+    let suite = UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let legacy = "cloud/HTTPS://EXAMPLE.COM/v1/"
+    let account = "cloud/https://example.com/v1"
+    let store = InMemorySecretStore()
+    var endpoint = EndpointSettings(tier: .cloud)
+    endpoint.baseURL = "HTTPS://EXAMPLE.COM/v1/"
+    endpoint.modelID = "test"
+    defaults.set(try JSONEncoder().encode(endpoint), forKey: "endpoint.cloud")
+    let workspace = ChatWorkspace(platform: .tvOS, defaults: defaults, secrets: store)
+    await workspace.prepare()
+    await store.store("legacy-test-key", for: legacy)
+    await store.store("", for: account)
+
+    endpoint.baseURL = "https://example.com/v1"
+    try await workspace.saveEndpoint(endpoint, key: "", tier: .cloud)
+    #expect(await store.secret(for: account) == "legacy-test-key")
+    #expect(await store.secret(for: legacy) == nil)
+    #expect(workspace.endpointSettings[.cloud] == endpoint)
+  }
+
   private func start(_ stream: InferenceStream) -> ChatViewModel {
     let chat = ChatViewModel(capability: device, policy: .cloudOnly)
     chat.configure(providers: [StreamProvider(events: stream)], capability: device)
@@ -161,6 +231,22 @@ struct ChatViewModelTests {
     }
     try #require(ready())
   }
+}
+
+private actor TemporarilyLockedStore: SecretStore {
+  private struct Locked: Error {}
+  let account: String
+  private var locked = true
+
+  init(account: String) { self.account = account }
+
+  func unlock() { locked = false }
+  func secret(for account: String) throws -> String? {
+    if locked { throw Locked() }
+    return account == self.account ? "test-key" : nil
+  }
+  func store(_ secret: String, for account: String) {}
+  func removeSecret(for account: String) {}
 }
 
 private struct StreamProvider: LLMProvider {

@@ -23,6 +23,10 @@ public struct ChatMessage: Identifiable, Codable, Equatable, Sendable {
   public var content: String
   public var reasoning: String?
 
+  package var hasContent: Bool {
+    !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
   public init(id: UUID = UUID(), role: Role, content: String, reasoning: String? = nil) {
     self.id = id
     self.role = role
@@ -64,7 +68,7 @@ public struct InferenceRequest: Codable, Equatable, Sendable {
 
   public func validate() throws {
     guard messages.last?.role == .user,
-      messages.allSatisfy({ !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
+      messages.allSatisfy(\.hasContent)
     else {
       throw InferenceError.invalidRequest(
         "Provide a nonempty conversation ending with a user message.")
@@ -135,7 +139,59 @@ public enum InferenceError: LocalizedError, Equatable, Sendable {
   }
 }
 
-public typealias InferenceStream = AsyncThrowingStream<InferenceStreamEvent, Error>
+public struct InferenceStream: AsyncSequence, Sendable {
+  public typealias Events = AsyncThrowingStream<InferenceStreamEvent, Error>
+  public typealias Continuation = Events.Continuation
+  public typealias AsyncIterator = Events.Iterator
+
+  private let events: Events
+  private let producer: Task<Void, Never>?
+
+  public init(
+    _ elementType: InferenceStreamEvent.Type = InferenceStreamEvent.self,
+    bufferingPolicy: Continuation.BufferingPolicy = .unbounded,
+    _ build: (Continuation) -> Void
+  ) {
+    self.init(Events(elementType, bufferingPolicy: bufferingPolicy, build))
+  }
+
+  public static func makeStream(
+    of elementType: InferenceStreamEvent.Type = InferenceStreamEvent.self,
+    throwing failureType: (any Error).Type = (any Error).self,
+    bufferingPolicy: Continuation.BufferingPolicy = .unbounded
+  ) -> (stream: Self, continuation: Continuation) {
+    let (events, continuation) = Events.makeStream(
+      of: elementType, throwing: failureType, bufferingPolicy: bufferingPolicy)
+    return (Self(events), continuation)
+  }
+
+  fileprivate init(_ events: Events, producer: Task<Void, Never>? = nil) {
+    self.events = events
+    self.producer = producer
+  }
+
+  public func makeAsyncIterator() -> AsyncIterator { events.makeAsyncIterator() }
+
+  package func forward(to continuation: Continuation) async throws {
+    try await withTaskCancellationHandler {
+      let result: Result<Void, Error>
+      do {
+        for try await event in self {
+          try Task.checkCancellation()
+          continuation.yield(event)
+        }
+        result = .success(())
+      } catch {
+        result = .failure(error)
+      }
+      await producer?.value
+      try Task.checkCancellation()
+      try result.get()
+    } onCancel: {
+      producer?.cancel()
+    }
+  }
+}
 
 public protocol LLMProvider: Sendable {
   var id: String { get }
@@ -144,6 +200,7 @@ public protocol LLMProvider: Sendable {
   var supportedPlatforms: Set<ApplePlatform> { get }
   var model: ModelDescriptor? { get }
   var isModelResident: Bool { get async }
+  var lanEndpoint: URL? { get }
 
   func availability(for capability: DeviceCapability) async -> ProviderAvailability
   func availability(for request: InferenceRequest, on capability: DeviceCapability) async
@@ -154,6 +211,7 @@ public protocol LLMProvider: Sendable {
 extension LLMProvider {
   public var model: ModelDescriptor? { nil }
   public var isModelResident: Bool { get async { false } }
+  public var lanEndpoint: URL? { nil }
 
   public func availability(for request: InferenceRequest, on capability: DeviceCapability) async
     -> ProviderAvailability
@@ -166,18 +224,21 @@ extension LLMProvider {
 public func makeInferenceStream(
   _ produce: @escaping @Sendable (InferenceStream.Continuation) async throws -> Void
 ) -> InferenceStream {
-  InferenceStream { continuation in
-    let producer = Task {
-      do {
-        try await produce(continuation)
-        try Task.checkCancellation()
-        continuation.finish()
-      } catch {
-        continuation.finish(throwing: error)
-      }
+  let (events, continuation) = InferenceStream.Events.makeStream()
+  let producer = Task {
+    do {
+      try Task.checkCancellation()
+      try await produce(continuation)
+      try Task.checkCancellation()
+      continuation.finish()
+    } catch {
+      continuation.finish(throwing: error)
     }
-    continuation.onTermination = { _ in producer.cancel() }
   }
+  continuation.onTermination = { termination in
+    if case .cancelled = termination { producer.cancel() }
+  }
+  return InferenceStream(events, producer: producer)
 }
 
 /// Flushes adjacent deltas at a display-friendly cadence, including partial output on failure.

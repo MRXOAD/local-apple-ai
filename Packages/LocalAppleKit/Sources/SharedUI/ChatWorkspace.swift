@@ -166,7 +166,10 @@
         await preparation.value
         return
       }
-      let task = Task { await restore() }
+      let task = Task {
+        await restore()
+        if startupError != nil { preparation = nil }
+      }
       preparation = task
       await task.value
     }
@@ -217,6 +220,17 @@
       if input.requiresAPIKey {
         replacedKey = try await secrets.secret(for: account)
         if key.isEmpty {
+          if replacedKey?.isEmpty != false {
+            try await migrateCredential(input, tier: tier, url: url)
+            if let previous, let previousURL,
+              previous.account(for: tier, url: previousURL) == account,
+              previous.legacyAccount(for: tier, url: previousURL)
+                != input.legacyAccount(for: tier, url: url)
+            {
+              try await migrateCredential(previous, tier: tier, url: previousURL)
+            }
+            replacedKey = try await secrets.secret(for: account)
+          }
           guard replacedKey?.isEmpty == false else {
             throw InferenceError.invalidRequest("Enter an API key for this endpoint.")
           }
@@ -279,8 +293,10 @@
     {
       let account = settings.account(for: tier, url: url)
       let legacy = settings.legacyAccount(for: tier, url: url)
-      guard account != legacy, let oldKey = try await secrets.secret(for: legacy) else { return }
-      if try await secrets.secret(for: account) == nil {
+      let currentKey = try await secrets.secret(for: account)
+      guard account != legacy, let oldKey = try await secrets.secret(for: legacy), !oldKey.isEmpty
+      else { return }
+      if currentKey?.isEmpty != false {
         try await secrets.store(oldKey, for: account)
       }
       try await secrets.removeSecret(for: legacy)

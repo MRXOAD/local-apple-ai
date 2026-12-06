@@ -126,6 +126,34 @@ struct OpenAICompatibleProviderTests {
     }
   }
 
+  @Test(arguments: [
+    "https://api.openai.com/v1", "http://169.254.169.254/v1", "http://169.254.170.2/v1",
+    "http://[fd00:ec2::254]/v1", "http://[FD00:0EC2:0:0:0:0:0:0254]/v1",
+    "http://8.8.8.8/v1", "http://100.128.0.1/v1", "http://studio.local.example/v1",
+  ])
+  func lanRejectsPublicAndMetadataEndpoints(_ endpoint: String) throws {
+    let url = try #require(URL(string: endpoint))
+    #expect(throws: InferenceError.self) {
+      try OpenAICompatibleProvider(
+        id: "lan", displayName: "LAN", tier: .lan, baseURL: url, modelID: "model",
+        style: .responses, secretStore: InMemorySecretStore(), transport: StubTransport(body: ""))
+    }
+  }
+
+  @Test(arguments: [
+    "10.1.2.3", "172.16.1.2", "192.168.1.2", "100.64.1.2", "100.127.1.2", "127.0.0.1",
+    "localhost", "[::1]", "[fd00::1]", "studio.local",
+  ])
+  func localOnlyCanRouteToPrivateLANEndpoints(_ host: String) async throws {
+    let url = try #require(URL(string: "http://\(host)/v1"))
+    let provider = try OpenAICompatibleProvider(
+      id: "lan", displayName: "LAN", tier: .lan, baseURL: url, modelID: "model",
+      style: .responses, secretStore: InMemorySecretStore(), transport: StubTransport(body: ""))
+    let decision = try await InferenceRouter(providers: [provider]).route(
+      request, policy: .localOnly, capability: .init(platform: .macOS, physicalMemoryBytes: 0))
+    #expect(decision.provider.id == "lan")
+  }
+
   @Test(arguments: ["https://provider.example/v1/../api", "https://provider.example/%2e%2e/api"])
   func rejectsParentDirectorySegments(_ url: String) throws {
     #expect(throws: InferenceError.self) {

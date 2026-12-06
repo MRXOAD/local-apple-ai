@@ -66,11 +66,15 @@ public actor LocalEngineRegistry {
     on capability: DeviceCapability
   ) async -> ProviderAvailability {
     guard !busy else { return .unavailable(reason: "The local engine is busy.") }
+    let epoch = evictionEpoch
     let result: ProviderAvailability
     if let request {
       result = await backend.availability(for: request, on: capability)
     } else {
       result = await backend.availability(for: capability)
+    }
+    guard epoch == evictionEpoch else {
+      return .unavailable(reason: "The local engine was unloaded during admission.")
     }
     return busy ? .unavailable(reason: "The local engine is busy.") : result
   }
@@ -96,11 +100,8 @@ public actor LocalEngineRegistry {
     resident = backend
 
     let task = Task {
-      for try await event in backend.stream(request) {
-        try Task.checkCancellation()
-        continuation.yield(event)
-      }
       try Task.checkCancellation()
+      try await backend.stream(request).forward(to: continuation)
     }
     generation = task
     defer { generation = nil }

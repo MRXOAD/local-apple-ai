@@ -61,6 +61,46 @@ struct ModelStorageManagerTests {
     #expect(try Data(contentsOf: outside) == Data("keep".utf8))
   }
 
+  @Test func rejectsSymlinkAncestorsOfTheRoot() async throws {
+    let temp = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let target = temp.appendingPathComponent("target", isDirectory: true)
+    let actual = ModelStorageManager(rootURL: target.appendingPathComponent("Models"))
+    let model = try await actual.modelDirectory(for: "sample", create: true)
+    try Data([1]).write(to: model.appendingPathComponent("weights.bin"))
+    let manifest = try await actual.manifest(for: "sample")
+    let link = temp.appendingPathComponent("linked-parent")
+    try FileManager.default.createSymbolicLink(at: link, withDestinationURL: target)
+    let storage = ModelStorageManager(rootURL: link.appendingPathComponent("Models"))
+
+    let error = ModelStorageManager.StorageError.unexpectedFileType("linked-parent")
+    await #expect(throws: error) { try await storage.verify(manifest, for: "sample") }
+    await #expect(throws: error) { try await storage.deleteModel(id: "sample") }
+    try await actual.verify(manifest, for: "sample")
+  }
+
+  @Test func checksDirectoryBeforeACombiningCharacterAfterTheSeparator() async throws {
+    let temp = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: temp) }
+    let storage = ModelStorageManager(rootURL: temp.appendingPathComponent("Models"))
+    let model = try await storage.modelDirectory(for: "sample", create: true)
+    let path = "safe/\u{0301}file"
+    let safe = model.appendingPathComponent("safe", isDirectory: true)
+    try FileManager.default.createSymbolicLink(at: safe, withDestinationURL: temp)
+    try Data([1]).write(to: temp.appendingPathComponent("\u{0301}file"))
+    await #expect(throws: ModelStorageManager.StorageError.unexpectedFileType("safe")) {
+      try await storage.fileURL(for: "sample", relativePath: path)
+    }
+
+    try FileManager.default.removeItem(at: safe)
+    try FileManager.default.createDirectory(at: safe, withIntermediateDirectories: false)
+    let file = try await storage.fileURL(for: "sample", relativePath: path)
+    try Data([2]).write(to: file)
+    let manifest = try await storage.manifest(for: "sample")
+    #expect(manifest.files.map(\.relativePath) == [path])
+    try await storage.verify(manifest, for: "sample")
+  }
+
   @Test func manifestCannotOmitFiles() async throws {
     let root = try makeTempDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
@@ -102,8 +142,10 @@ struct ModelStorageManagerTests {
   }
 
   private func makeTempDirectory() throws -> URL {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
-      UUID().uuidString, isDirectory: true)
+    let temporary = FileManager.default.temporaryDirectory
+    let path = temporary.path
+    let parent = path.hasPrefix("/var/") ? URL(fileURLWithPath: "/private" + path) : temporary
+    let root = parent.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
     return root
   }

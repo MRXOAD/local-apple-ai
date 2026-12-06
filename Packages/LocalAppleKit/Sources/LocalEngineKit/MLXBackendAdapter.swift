@@ -25,6 +25,7 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
   private let generate: @Sendable (InferenceRequest, MLXMemoryConfiguration) -> InferenceStream
   private let release: @Sendable (UnloadReason) async -> Void
 
+  /// Use `makeInferenceStream` for asynchronous generation so cancellation can drain the driver.
   public init(
     model: ModelDescriptor,
     capability: DeviceCapability,
@@ -38,6 +39,7 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
       generate: generate, unload: unload)
   }
 
+  /// Use `makeInferenceStream` for asynchronous generation so cancellation can drain the driver.
   public init(
     model: ModelDescriptor,
     capability: @escaping @Sendable () -> DeviceCapability,
@@ -89,10 +91,8 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
       }
       let config = MLXMemoryConfiguration(
         budget: policy.budget(for: capability), model: descriptor, request: request)
-      for try await event in generate(request, config) {
-        try Task.checkCancellation()
-        continuation.yield(event)
-      }
+      try Task.checkCancellation()
+      try await generate(request, config).forward(to: continuation)
     }
   }
 

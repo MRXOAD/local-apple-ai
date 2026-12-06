@@ -21,6 +21,8 @@
         .onChange(of: scenePhase) { _, phase in
           if phase == .background {
             Task { await workspace.releaseLocalModel(reason: .background) }
+          } else if phase == .active {
+            Task { await workspace.prepare() }
           }
         }
         #if os(iOS) || os(tvOS)

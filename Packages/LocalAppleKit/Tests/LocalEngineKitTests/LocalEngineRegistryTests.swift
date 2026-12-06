@@ -50,6 +50,116 @@ struct LocalEngineRegistryTests {
     #expect(await backend.unloadReasons == [.memoryPressure])
   }
 
+  @Test(arguments: [BackendKind.mlx, .llamaCpp])
+  func evictionDuringAdapterAdmissionPreventsDriverInvocation(_ kind: BackendKind) async throws {
+    let admission = CancellationGate()
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    let unloaded = OSAllocatedUnfairLock(initialState: false)
+    let device = DeviceCapability(
+      platform: .macOS, physicalMemoryBytes: 16_000_000_000, supportsMetal: true)
+    let model = ModelDescriptor(
+      id: "paused", name: "Paused", parameterBillions: 0.5, quantization: .q4,
+      estimatedMemoryMB: 350, recommendedContextLength: 2_048, backendKind: kind)
+    let loadedModelID: @Sendable () async -> String? = {
+      await admission.suspend()
+      return nil
+    }
+    let generate: @Sendable () -> InferenceStream = {
+      calls.withLock { $0 += 1 }
+      return InferenceStream { $0.finish() }
+    }
+    let unload: @Sendable (UnloadReason) async -> Void = { _ in
+      unloaded.withLock { $0 = true }
+    }
+    let backend: any LocalInferenceBackend =
+      if kind == .mlx {
+        MLXBackendAdapter(
+          model: model, capability: device, loadedModelID: loadedModelID,
+          generate: { _, _ in generate() }, unload: unload)
+      } else {
+        LlamaCppBackendAdapter(
+          model: model, capability: device,
+          driver: TestLlamaDriver(loaded: loadedModelID, generate: generate, release: unload))
+      }
+    let registry = LocalEngineRegistry()
+    try await registry.register(backend)
+    let provider = try #require(await registry.providers().first)
+    let inference = Task {
+      for try await _ in provider.stream(request) {}
+    }
+    await admission.waitUntilSuspended()
+    let eviction = Task { await registry.unloadIfNeeded(reason: .memoryPressure) }
+    for await _ in admission.cancelled.stream { break }
+    #expect(!unloaded.withLock { $0 })
+    await admission.resume()
+    await eviction.value
+    await #expect(throws: CancellationError.self) { try await inference.value }
+    #expect(unloaded.withLock { $0 })
+    #expect(calls.withLock { $0 } == 0)
+  }
+
+  @Test func evictionWaitsForDriverCleanupBeforeReleasingTheModel() async throws {
+    let cleanup = CancellationGate()
+    let driverExited = OSAllocatedUnfairLock(initialState: false)
+    let device = DeviceCapability(platform: .macOS, physicalMemoryBytes: 16_000_000_000)
+    let model = ModelDescriptor(
+      id: "driver", name: "Driver", parameterBillions: 0.5, quantization: .q4,
+      estimatedMemoryMB: 350, recommendedContextLength: 2_048, backendKind: .llamaCpp)
+    let driver = TestLlamaDriver(
+      loaded: { nil },
+      generate: {
+        makeInferenceStream { continuation in
+          continuation.yield(.token("ready"))
+          await cleanup.suspend()
+          driverExited.withLock { $0 = true }
+        }
+      },
+      release: { _ in #expect(driverExited.withLock { $0 }) })
+    let registry = LocalEngineRegistry()
+    try await registry.register(
+      LlamaCppBackendAdapter(model: model, capability: device, driver: driver))
+    let provider = try #require(await registry.providers().first)
+    var iterator = provider.stream(request).makeAsyncIterator()
+    #expect(try await iterator.next() == .token("ready"))
+    await cleanup.waitUntilSuspended()
+    let eviction = Task { await registry.unloadIfNeeded(reason: .memoryPressure) }
+    for await _ in cleanup.cancelled.stream { break }
+    await cleanup.resume()
+    await eviction.value
+    await #expect(throws: CancellationError.self) { try await iterator.next() }
+  }
+
+  @Test func routeAdmissionThatResumesAfterEvictionCannotInvokeTheDriver() async throws {
+    let admission = CancellationGate()
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    let device = DeviceCapability(
+      platform: .macOS, physicalMemoryBytes: 16_000_000_000, supportsMetal: true)
+    let model = try #require(ModelCatalog.starter.first { $0.backendKind == .mlx })
+    let backend = MLXBackendAdapter(
+      model: model, capability: device,
+      loadedModelID: {
+        await admission.suspend()
+        return nil
+      },
+      generate: { _, _ in
+        calls.withLock { $0 += 1 }
+        return InferenceStream { $0.finish() }
+      },
+      unload: { _ in })
+    let registry = LocalEngineRegistry()
+    try await registry.register(backend)
+    let router = InferenceRouter(providers: await registry.providers())
+    let inference = Task {
+      let decision = try await router.route(request, policy: .localOnly, capability: device)
+      for try await _ in decision.provider.stream(request) {}
+    }
+    await admission.waitUntilSuspended()
+    await registry.unloadIfNeeded(reason: .memoryPressure)
+    await admission.resume()
+    await #expect(throws: InferenceError.self) { try await inference.value }
+    #expect(calls.withLock { $0 } == 0)
+  }
+
   @Test func duplicateRegistrationIsExplicit() async throws {
     let registry = LocalEngineRegistry()
     let backend = TestBackend(id: "duplicate")
@@ -110,6 +220,48 @@ struct LocalEngineRegistryTests {
     await registry.unloadIfNeeded(reason: .memoryPressure)
     returned.withLock { $0 = true }
   }
+}
+
+private actor CancellationGate {
+  nonisolated let cancelled = AsyncStream<Void>.makeStream()
+  private let entered = AsyncStream<Void>.makeStream()
+  private var continuation: CheckedContinuation<Void, Never>?
+  private var didSuspend = false
+
+  func suspend() async {
+    guard !didSuspend else { return }
+    didSuspend = true
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        self.continuation = continuation
+        entered.continuation.yield(())
+      }
+    } onCancel: {
+      cancelled.continuation.yield(())
+    }
+  }
+
+  func waitUntilSuspended() async {
+    for await _ in entered.stream { break }
+  }
+
+  func resume() {
+    continuation?.resume()
+    continuation = nil
+  }
+}
+
+private struct TestLlamaDriver: LlamaCppRuntimeDriver {
+  let kvCacheBytesPerToken = 16_384
+  let loaded: @Sendable () async -> String?
+  let generate: @Sendable () -> InferenceStream
+  let release: @Sendable (UnloadReason) async -> Void
+
+  var loadedModelID: String? { get async { await loaded() } }
+  func stream(_ request: InferenceRequest, policy: GGUFRuntimePolicy) -> InferenceStream {
+    generate()
+  }
+  func unload(reason: UnloadReason) async { await release(reason) }
 }
 
 private actor TestBackend: LocalInferenceBackend {

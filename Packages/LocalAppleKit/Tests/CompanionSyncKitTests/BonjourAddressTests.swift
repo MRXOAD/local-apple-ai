@@ -6,8 +6,7 @@ import Testing
 
 struct BonjourAddressTests {
   @Test(arguments: [
-    "studio.local.", "nas-1.LOCAL", "10.1.2.3", "172.31.0.1", "192.168.0.1", "169.254.1.2",
-    "fd00::1", "fe80::1",
+    "studio.local.", "nas-1.LOCAL", "10.1.2.3", "172.31.0.1", "192.168.0.1", "fd00::1",
   ])
   func acceptsLocalNamesAndPrivateAddresses(_ host: String) throws {
     let endpoint = try BonjourAddress.endpoint(host: host, port: 11_434)
@@ -20,6 +19,8 @@ struct BonjourAddressTests {
   @Test(arguments: [
     "example.com.", "studio.local.evil", "8.8.8.8", "127.0.0.1", "172.32.0.1",
     "::ffff:192.168.0.1", "studio..local", "user@studio.local",
+    "169.254.1.2", "169.254.169.254", "169.254.170.2", "fd00:ec2::254",
+    "FD00:0EC2:0:0:0:0:0:0254", "fe80::1", "febf::1",
   ])
   func rejectsUntrustedHosts(_ host: String) {
     #expect(throws: InferenceError.self) { try BonjourAddress.endpoint(host: host, port: 11_434) }

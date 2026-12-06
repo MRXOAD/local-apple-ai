@@ -93,7 +93,7 @@ public final class ChatViewModel {
     }
     conversations[conversation].messages.append(contentsOf: [userMessage, reply])
     let replyIndex = conversations[conversation].messages.count - 1
-    let history = conversations[conversation].messages.dropLast().filter { !$0.content.isEmpty }
+    let history = conversations[conversation].messages.dropLast().filter(\.hasContent)
     let request = InferenceRequest(
       messages: history, maxOutputTokens: capability.platform == .watchOS ? 256 : nil)
     let router = InferenceRouter(providers: providers)
@@ -147,7 +147,9 @@ public final class ChatViewModel {
 
   private func endTurn(conversation: Int, replyIndex: Int) {
     let reply = conversations[conversation].messages[replyIndex]
-    if reply.content.isEmpty, reply.reasoning?.isEmpty != false {
+    if !reply.hasContent,
+      reply.reasoning?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty != false
+    {
       conversations[conversation].messages.removeLast()
     }
     isGenerating = false

@@ -13,6 +13,7 @@ public struct OpenAICompatibleProvider: LLMProvider {
   public let displayName: String
   public let tier: InferenceTier
   public let supportedPlatforms: Set<ApplePlatform>
+  public var lanEndpoint: URL? { tier == .lan ? endpoint : nil }
 
   private let endpoint: URL
   private let modelID: String
@@ -149,6 +150,10 @@ public struct OpenAICompatibleProvider: LLMProvider {
     else {
       throw InferenceError.invalidRequest(
         "Enter a base URL without credentials or a query. Cloud endpoints require HTTPS.")
+    }
+    guard tier != .lan || LocalNetworkAddress.isLANEndpoint(url) else {
+      throw InferenceError.invalidRequest(
+        "A LAN provider requires a local or private-network endpoint.")
     }
     let path = parts.path.split(separator: "/")
     guard !path.contains(".."), !parts.path.contains("\\") else {
