@@ -17,6 +17,7 @@ public struct MLXBackendAdapter: LocalInferenceBackend {
   public let supportedPlatforms: Set<ApplePlatform> = [.iOS, .iPadOS, .macOS]
   public var model: ModelDescriptor? { descriptor }
   public var loadedModelID: String? { get async { await currentModel() } }
+  public var currentCapability: DeviceCapability? { capability() }
 
   private let descriptor: ModelDescriptor
   private let capability: @Sendable () -> DeviceCapability

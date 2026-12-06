@@ -26,7 +26,7 @@ jobs:
         run: |
           swift --version
           swift build -Xswiftc -warnings-as-errors
-          swift test
+          swift test -Xswiftc -warnings-as-errors
 
   apps:
     runs-on: macos-26

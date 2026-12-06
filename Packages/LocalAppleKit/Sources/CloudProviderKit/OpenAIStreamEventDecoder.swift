@@ -74,9 +74,11 @@ public struct OpenAIStreamEventDecoder: Sendable {
     switch event.type ?? name {
     case "response.output_text.delta", "response.refusal.delta":
       guard let delta = event.delta else { throw Self.missingDelta }
+      guard !delta.isEmpty else { return [] }
       return [.token(delta)]
     case "response.reasoning_text.delta", "response.reasoning_summary_text.delta":
       guard let delta = event.delta else { throw Self.missingDelta }
+      guard !delta.isEmpty else { return [] }
       return [.reasoning(delta)]
     case "response.completed", "response.incomplete":
       var events: [InferenceStreamEvent] = []

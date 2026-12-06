@@ -59,6 +59,7 @@ public struct LlamaCppBackendAdapter: LocalInferenceBackend {
   public let supportedPlatforms: Set<ApplePlatform>
   public var model: ModelDescriptor? { descriptor }
   public var loadedModelID: String? { get async { await driver.loadedModelID } }
+  public var currentCapability: DeviceCapability? { capability() }
 
   private let descriptor: ModelDescriptor
   private let capability: @Sendable () -> DeviceCapability

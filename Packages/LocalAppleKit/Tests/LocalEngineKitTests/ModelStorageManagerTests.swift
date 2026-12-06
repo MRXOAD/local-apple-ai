@@ -141,6 +141,43 @@ struct ModelStorageManagerTests {
     }
   }
 
+  @Test func rejectsAnAliasOfAnExistingModelOnCaseInsensitiveStorage() async throws {
+    let root = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let storage = ModelStorageManager(rootURL: root)
+    let directory = try await storage.modelDirectory(for: "NamedModel", create: true)
+    let file = directory.appendingPathComponent("weights.bin")
+    try Data([1]).write(to: file)
+    let alias = root.appendingPathComponent("namedmodel")
+    if FileManager.default.fileExists(atPath: alias.path) {
+      let error = ModelStorageManager.StorageError.invalidPath("namedmodel")
+      await #expect(throws: error) {
+        try await storage.modelDirectory(for: "namedmodel", create: true)
+      }
+      await #expect(throws: error) { try await storage.deleteModel(id: "namedmodel") }
+    } else {
+      let separate = try await storage.modelDirectory(for: "namedmodel", create: true)
+      #expect(separate.path == alias.path)
+      try await storage.deleteModel(id: "namedmodel")
+    }
+    #expect(try Data(contentsOf: file) == Data([1]))
+  }
+
+  @Test func manifestRejectsUnicodeCaseAliases() async throws {
+    let root = try makeTempDirectory()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let storage = ModelStorageManager(rootURL: root)
+    let entries = ["σ.bin", "ς.bin"].map {
+      ModelFileManifest.Entry(relativePath: $0, byteCount: 1, sha256: "")
+    }
+    await #expect(
+      throws: ModelStorageManager.StorageError.manifestMismatch(
+        "Expected a nonempty manifest with case-insensitively unique paths.")
+    ) {
+      try await storage.verify(.init(files: entries), for: "sample")
+    }
+  }
+
   private func makeTempDirectory() throws -> URL {
     let temporary = FileManager.default.temporaryDirectory
     let path = temporary.path

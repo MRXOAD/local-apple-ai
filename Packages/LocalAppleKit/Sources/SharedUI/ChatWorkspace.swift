@@ -101,7 +101,7 @@
       }
       let capability = readCapability()
       let backends = localBackends + makeLocalBackends(readCapability)
-      let registry = LocalEngineRegistry()
+      let registry = LocalEngineRegistry(readCapability: readCapability)
       let setup = Task {
         if [.iOS, .iPadOS, .macOS].contains(platform) {
           try await registry.register(FoundationModelsBackend())

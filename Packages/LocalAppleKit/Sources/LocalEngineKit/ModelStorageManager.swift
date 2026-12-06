@@ -93,7 +93,7 @@ public actor ModelStorageManager {
 
   public func verify(_ expected: ModelFileManifest, for id: String) throws {
     let paths = Set(expected.files.map(\.relativePath))
-    let foldedPaths = Set(paths.map { $0.lowercased() })
+    let foldedPaths = Set(paths.map { $0.folding(options: .caseInsensitive, locale: nil) })
     guard !paths.isEmpty, foldedPaths.count == expected.files.count else {
       throw StorageError.manifestMismatch(
         "Expected a nonempty manifest with case-insensitively unique paths.")
@@ -129,7 +129,7 @@ public actor ModelStorageManager {
     try validateID(id)
     try withRoot { root in
       guard let root else { return }
-      try withEntry(id, at: root, directory: true) { directory in
+      try withExactModelEntry(id, at: root) { directory in
         guard let directory else { return }
         try deleteContents(of: directory)
         guard unlinkat(root, id, AT_REMOVEDIR) == 0 else { throw posixError() }
@@ -173,7 +173,20 @@ public actor ModelStorageManager {
     try validateID(id)
     return try withRoot(create: create) { root in
       guard let root else { return try body(nil) }
-      return try withEntry(id, at: root, directory: true, create: create, body)
+      return try withExactModelEntry(id, at: root, create: create, body)
+    }
+  }
+
+  private func withExactModelEntry<Result>(
+    _ id: String, at root: Int32, create: Bool = false, _ body: (Int32?) throws -> Result
+  ) throws -> Result {
+    try withEntry(id, at: root, directory: true, create: create) { descriptor in
+      if descriptor != nil,
+        !(try directoryEntries(root)).contains(where: { $0.utf8.elementsEqual(id.utf8) })
+      {
+        throw StorageError.invalidPath(id)
+      }
+      return try body(descriptor)
     }
   }
 

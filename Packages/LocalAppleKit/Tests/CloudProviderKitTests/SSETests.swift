@@ -26,6 +26,17 @@ struct SSETests {
     #expect(try decoder.finish().isEmpty)
   }
 
+  @Test(arguments: [
+    "response.output_text.delta", "response.refusal.delta",
+    "response.reasoning_text.delta", "response.reasoning_summary_text.delta",
+  ])
+  func responsesIgnoresEmptyDeltas(_ type: String) throws {
+    var decoder = OpenAIStreamEventDecoder(style: .responses)
+    let event = ServerSentEvent(data: #"{"type":"\#(type)","delta":""}"#)
+    #expect(try decoder.decode(event).isEmpty)
+    #expect(!decoder.isFinished)
+  }
+
   @Test func responsesExplicitlyFailsOnProviderError() throws {
     var decoder = OpenAIStreamEventDecoder(style: .responses)
     let event = ServerSentEvent(

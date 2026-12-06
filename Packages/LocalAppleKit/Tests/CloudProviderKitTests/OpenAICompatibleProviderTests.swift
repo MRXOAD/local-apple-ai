@@ -177,6 +177,16 @@ struct OpenAICompatibleProviderTests {
       await transport.lastRequest?.url?.path == "/v1beta/openai/chat/completions")
   }
 
+  @Test func preservesAnUppercaseVersionSegment() async throws {
+    let transport = StubTransport(body: "data: [DONE]\n\n")
+    let baseURL: URL = try #require(URL(string: "https://provider.example/V1"))
+    let provider = try OpenAICompatibleProvider(
+      id: "test", displayName: "Test", tier: .cloud, baseURL: baseURL, modelID: "model",
+      style: .chatCompletions, secretStore: InMemorySecretStore(), transport: transport)
+    #expect(try await collect(provider.stream(request)) == [.finished(.stop)])
+    #expect(await transport.lastRequest?.url?.path == "/V1/chat/completions")
+  }
+
   @Test func urlSessionTransportPreservesFramingAndSplitUTF8() async throws {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [ChunkProtocol.self]

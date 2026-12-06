@@ -13,8 +13,11 @@ public actor LocalEngineRegistry {
   private var running = false
   private var eviction: Task<Void, Never>?
   private var evictionEpoch: UInt64 = 0
+  private let readCapability: (@Sendable () -> DeviceCapability)?
 
-  public init() {}
+  public init(readCapability: (@Sendable () -> DeviceCapability)? = nil) {
+    self.readCapability = readCapability
+  }
 
   public func register(_ backend: any LocalInferenceBackend) throws {
     guard backend.tier == .onDevice, backend.model?.tier == .onDevice else {
@@ -61,6 +64,18 @@ public actor LocalEngineRegistry {
 
   private var busy: Bool { running || eviction != nil }
 
+  private func releasableModelMemoryBytes(for backend: any LocalInferenceBackend) async -> UInt64 {
+    guard !busy, let resident, resident.id != backend.id,
+      let footprint = resident.estimatedFootprintMB, footprint > 0
+    else { return 0 }
+    let epoch = evictionEpoch
+    guard let loadedID = await resident.loadedModelID, loadedID == resident.model?.id,
+      !busy, epoch == evictionEpoch, self.resident?.id == resident.id
+    else { return 0 }
+    let (bytes, overflow) = UInt64(footprint).multipliedReportingOverflow(by: 1_048_576)
+    return overflow ? 0 : bytes
+  }
+
   private func availability(
     of backend: any LocalInferenceBackend, for request: InferenceRequest?,
     on capability: DeviceCapability
@@ -92,11 +107,20 @@ public actor LocalEngineRegistry {
     defer { running = false }
 
     let epoch = evictionEpoch
-    if let previous = resident, previous.id != backend.id {
+    let switchingModels = resident.map { $0.id != backend.id } == true
+    if switchingModels {
       await beginEviction(reason: .modelSwitch).value
     }
     try Task.checkCancellation()
     guard epoch == evictionEpoch else { throw CancellationError() }
+    if switchingModels, let device = readCapability?() ?? backend.currentCapability,
+      let model = backend.model
+    {
+      if let reason = MemoryBudgetPolicy().rejectionReason(for: model, on: device, request: request)
+      {
+        throw InferenceError.providerUnavailable(id: backend.id, reason: reason)
+      }
+    }
     resident = backend
 
     let task = Task {
@@ -124,6 +148,10 @@ public actor LocalEngineRegistry {
 
     var isModelResident: Bool {
       get async { await backend.isModelResident }
+    }
+
+    var releasableModelMemoryBytes: UInt64 {
+      get async { await registry.releasableModelMemoryBytes(for: backend) }
     }
 
     func availability(for capability: DeviceCapability) async -> ProviderAvailability {

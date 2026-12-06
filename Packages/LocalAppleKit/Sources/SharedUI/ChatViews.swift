@@ -207,7 +207,7 @@
           MessageBubbleView(message: message)
         }
       #else
-        if pending && message.content.isEmpty && message.reasoning == nil {
+        if pending && message.content.isEmpty && message.reasoning?.isEmpty != false {
           ProgressView().accessibilityLabel("Waiting for a reply")
         } else {
           MessageBubbleView(message: message)

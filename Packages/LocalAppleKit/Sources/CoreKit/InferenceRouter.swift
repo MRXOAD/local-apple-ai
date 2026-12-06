@@ -83,6 +83,7 @@ public struct InferenceRouter: Sendable {
     if provider.tier == .lan, provider.lanEndpoint.map(LocalNetworkAddress.isLANEndpoint) != true {
       return "A LAN provider requires a local or private-network endpoint."
     }
+    var admissionDevice = device
     if provider.tier == .onDevice {
       guard let model = provider.model, model.tier == .onDevice else {
         return "The provider has no on-device model budget metadata."
@@ -96,13 +97,17 @@ public struct InferenceRouter: Sendable {
         } else {
           false
         }
+      if !resident, device.availableProcessMemoryBytes != nil {
+        admissionDevice = await device.creditingReleasableMemory(
+          provider.releasableModelMemoryBytes)
+      }
       if let reason = memoryPolicy.rejectionReason(
-        for: model, on: device, request: request, modelIsResident: resident)
+        for: model, on: admissionDevice, request: request, modelIsResident: resident)
       {
         return reason
       }
     }
-    let availability = await provider.availability(for: request, on: device)
+    let availability = await provider.availability(for: request, on: admissionDevice)
     try Task.checkCancellation()
     if case .unavailable(let reason) = availability { return reason }
     return nil

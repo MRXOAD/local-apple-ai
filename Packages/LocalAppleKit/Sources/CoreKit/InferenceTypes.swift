@@ -200,6 +200,7 @@ public protocol LLMProvider: Sendable {
   var supportedPlatforms: Set<ApplePlatform> { get }
   var model: ModelDescriptor? { get }
   var isModelResident: Bool { get async }
+  var releasableModelMemoryBytes: UInt64 { get async }
   var lanEndpoint: URL? { get }
 
   func availability(for capability: DeviceCapability) async -> ProviderAvailability
@@ -211,6 +212,7 @@ public protocol LLMProvider: Sendable {
 extension LLMProvider {
   public var model: ModelDescriptor? { nil }
   public var isModelResident: Bool { get async { false } }
+  public var releasableModelMemoryBytes: UInt64 { get async { 0 } }
   public var lanEndpoint: URL? { nil }
 
   public func availability(for request: InferenceRequest, on capability: DeviceCapability) async

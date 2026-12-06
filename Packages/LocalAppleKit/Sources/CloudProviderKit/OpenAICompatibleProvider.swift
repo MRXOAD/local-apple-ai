@@ -173,7 +173,9 @@ public struct OpenAICompatibleProvider: LLMProvider {
 
   private static func isVersionSegment(_ segment: Substring) -> Bool {
     let bytes = segment.utf8
-    guard bytes.first == 118, let first = bytes.dropFirst().first, (48...57).contains(first) else {
+    guard bytes.first == 118 || bytes.first == 86,
+      let first = bytes.dropFirst().first, (48...57).contains(first)
+    else {
       return false
     }
     return bytes.dropFirst().allSatisfy { byte in

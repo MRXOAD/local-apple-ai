@@ -36,6 +36,16 @@ public struct DeviceCapability: Equatable, Sendable {
     self.allowExperimentalWatchLocal = allowExperimentalWatchLocal
   }
 
+  func creditingReleasableMemory(_ bytes: UInt64) -> Self {
+    guard let availableProcessMemoryBytes, bytes > 0 else { return self }
+    let (headroom, overflow) = availableProcessMemoryBytes.addingReportingOverflow(bytes)
+    return Self(
+      platform: platform, physicalMemoryBytes: physicalMemoryBytes,
+      availableProcessMemoryBytes: overflow ? .max : headroom,
+      supportsFoundationModels: supportsFoundationModels, supportsMetal: supportsMetal,
+      allowExperimentalWatchLocal: allowExperimentalWatchLocal)
+  }
+
   public static func current(
     platform: ApplePlatform,
     supportsFoundationModels: Bool = false,

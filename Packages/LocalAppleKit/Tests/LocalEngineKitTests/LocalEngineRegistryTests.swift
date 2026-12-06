@@ -37,6 +37,53 @@ struct LocalEngineRegistryTests {
     #expect(await second.unloadReasons == [.background])
   }
 
+  @Test(arguments: [900, 820])
+  func modelSwitchCreditsResidentWeightsAndRechecksLiveHeadroom(_ afterUnloadMB: Int)
+    async throws
+  {
+    let headroomMB = OSAllocatedUnfairLock(initialState: 900)
+    let readDevice: @Sendable () -> DeviceCapability = {
+      DeviceCapability(
+        platform: .iOS, physicalMemoryBytes: 4_096 * 1_048_576,
+        availableProcessMemoryBytes: UInt64(headroomMB.withLock { $0 }) * 1_048_576)
+    }
+    let registry = LocalEngineRegistry(readCapability: readDevice)
+    let first = TestBackend(id: "first", estimatedMemoryMB: 800) {
+      headroomMB.withLock { $0 = afterUnloadMB }
+    }
+    let second = TestBackend(id: "second", estimatedMemoryMB: 800)
+    try await registry.register(first)
+    try await registry.register(second)
+    let router = InferenceRouter(providers: await registry.providers())
+    let firstRequest = InferenceRequest(messages: request.messages, preferredLocalModelID: "first")
+    let firstDecision = try await router.route(
+      firstRequest, policy: .localOnly, capability: readDevice())
+    for try await _ in firstDecision.provider.stream(firstRequest) {}
+    headroomMB.withLock { $0 = 100 }
+    let secondRequest = InferenceRequest(
+      messages: request.messages, preferredLocalModelID: "second")
+
+    let secondDecision = try await router.route(
+      secondRequest, policy: .localOnly, capability: readDevice())
+    #expect(secondDecision.provider.id == "second")
+    #expect(await first.unloadReasons.isEmpty)
+    if afterUnloadMB == 900 {
+      for try await _ in secondDecision.provider.stream(secondRequest) {}
+      #expect(await registry.loadedModel()?.id == "second")
+    } else {
+      await #expect(
+        throws: InferenceError.providerUnavailable(
+          id: "second",
+          reason: "There is insufficient process memory headroom to run this model safely.")
+      ) {
+        for try await _ in secondDecision.provider.stream(secondRequest) {}
+      }
+      #expect(await second.loadedModelID == nil)
+      #expect(await registry.loadedModel() == nil)
+    }
+    #expect(await first.unloadReasons == [.modelSwitch])
+  }
+
   @Test func evictionCancelsActiveInferenceAndReleasesModel() async throws {
     let registry = LocalEngineRegistry()
     let backend = TestBackend(id: "blocking", holdsStream: true)
@@ -275,14 +322,15 @@ private actor TestBackend: LocalInferenceBackend {
   private(set) var unloadReasons: [UnloadReason] = []
 
   init(
-    id: String, holdsStream: Bool = false, waitOnUnload: @escaping @Sendable () async -> Void = {}
+    id: String, holdsStream: Bool = false, estimatedMemoryMB: Int = 350,
+    waitOnUnload: @escaping @Sendable () async -> Void = {}
   ) {
     self.id = id
     self.holdsStream = holdsStream
     self.waitOnUnload = waitOnUnload
     model = ModelDescriptor(
       id: id, name: id, parameterBillions: 0.5, quantization: .q4,
-      estimatedMemoryMB: 350, recommendedContextLength: 2_048, backendKind: .llamaCpp
+      estimatedMemoryMB: estimatedMemoryMB, recommendedContextLength: 2_048, backendKind: .llamaCpp
     )
   }
 
